@@ -250,37 +250,6 @@ func TestSanitizeEventMessage_TruncatesLong(t *testing.T) {
 
 // --- findExistingResourceBySubdomainFromMap ---
 
-func TestFindExistingResourceBySubdomainFromMap_NilMap(t *testing.T) {
-	r := &HTTPRouteReconciler{}
-	result := r.findExistingResourceBySubdomainFromMap("test.example.com", nil)
-	assert.Empty(t, result)
-}
-
-func TestFindExistingResourceBySubdomainFromMap_Found(t *testing.T) {
-	r := &HTTPRouteReconciler{}
-	m := map[string]string{
-		"test.example.com":  "res-123",
-		"other.example.com": "res-456",
-	}
-	result := r.findExistingResourceBySubdomainFromMap("test.example.com", m)
-	assert.Equal(t, "res-123", result)
-}
-
-func TestFindExistingResourceBySubdomainFromMap_NotFound(t *testing.T) {
-	r := &HTTPRouteReconciler{}
-	m := map[string]string{
-		"other.example.com": "res-456",
-	}
-	result := r.findExistingResourceBySubdomainFromMap("test.example.com", m)
-	assert.Empty(t, result)
-}
-
-func TestFindExistingResourceBySubdomainFromMap_EmptyMap(t *testing.T) {
-	r := &HTTPRouteReconciler{}
-	result := r.findExistingResourceBySubdomainFromMap("test.example.com", map[string]string{})
-	assert.Empty(t, result)
-}
-
 // --- extractHeadersFromRoute ---
 
 func TestExtractHeadersFromRoute_NoRules(t *testing.T) {
@@ -420,80 +389,6 @@ func TestExtractHeadersFromRoute_MultipleRules(t *testing.T) {
 }
 
 // --- findExistingResourceBySubdomainAPI ---
-
-func TestFindExistingResourceBySubdomainAPI_Found(t *testing.T) {
-	mockClient := new(internalMockPangolin)
-	r := &HTTPRouteReconciler{PangolinClient: mockClient}
-	log := ctrl.Log.WithName("test")
-	ctx := context.Background()
-
-	mockClient.On("ListResources", ctx).Return([]map[string]interface{}{
-		{"name": "other.example.com", "resourceId": "res-111"},
-		{"name": "test.example.com", "resourceId": "res-222"},
-	}, nil)
-
-	id, err := r.findExistingResourceBySubdomainAPI(ctx, "test.example.com", log)
-	assert.NoError(t, err)
-	assert.Equal(t, "res-222", id)
-}
-
-func TestFindExistingResourceBySubdomainAPI_NotFound(t *testing.T) {
-	mockClient := new(internalMockPangolin)
-	r := &HTTPRouteReconciler{PangolinClient: mockClient}
-	log := ctrl.Log.WithName("test")
-	ctx := context.Background()
-
-	mockClient.On("ListResources", ctx).Return([]map[string]interface{}{
-		{"name": "other.example.com", "resourceId": "res-111"},
-	}, nil)
-
-	id, err := r.findExistingResourceBySubdomainAPI(ctx, "test.example.com", log)
-	assert.NoError(t, err)
-	assert.Empty(t, id)
-}
-
-func TestFindExistingResourceBySubdomainAPI_ListError(t *testing.T) {
-	mockClient := new(internalMockPangolin)
-	r := &HTTPRouteReconciler{PangolinClient: mockClient}
-	log := ctrl.Log.WithName("test")
-	ctx := context.Background()
-
-	mockClient.On("ListResources", ctx).Return(nil, errors.New("api error"))
-
-	id, err := r.findExistingResourceBySubdomainAPI(ctx, "test.example.com", log)
-	assert.Error(t, err)
-	assert.Empty(t, id)
-}
-
-func TestFindExistingResourceBySubdomainAPI_NilResourceID(t *testing.T) {
-	mockClient := new(internalMockPangolin)
-	r := &HTTPRouteReconciler{PangolinClient: mockClient}
-	log := ctrl.Log.WithName("test")
-	ctx := context.Background()
-
-	mockClient.On("ListResources", ctx).Return([]map[string]interface{}{
-		{"name": "test.example.com", "resourceId": nil},
-	}, nil)
-
-	id, err := r.findExistingResourceBySubdomainAPI(ctx, "test.example.com", log)
-	assert.NoError(t, err)
-	assert.Empty(t, id)
-}
-
-func TestFindExistingResourceBySubdomainAPI_NumericResourceID(t *testing.T) {
-	mockClient := new(internalMockPangolin)
-	r := &HTTPRouteReconciler{PangolinClient: mockClient}
-	log := ctrl.Log.WithName("test")
-	ctx := context.Background()
-
-	mockClient.On("ListResources", ctx).Return([]map[string]interface{}{
-		{"name": "test.example.com", "resourceId": float64(42)},
-	}, nil)
-
-	id, err := r.findExistingResourceBySubdomainAPI(ctx, "test.example.com", log)
-	assert.NoError(t, err)
-	assert.Equal(t, "42", id)
-}
 
 // --- createPangolinResourceForHostname ---
 

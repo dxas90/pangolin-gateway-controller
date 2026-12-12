@@ -66,8 +66,9 @@ return r.Update(ctx, fresh)
 
 **Implementation:**
 
-- File: `pkg/controller/gateway_controller.go:updateGatewayStatus()`
+- Files: `pkg/controller/gateway_controller.go:updateGatewayStatus()` for Gateways; `pkg/controller/route_lifecycle.go:writeParentStatus()` for all route kinds
 - Uses `retry.RetryOnConflict()` with fresh resource fetch
+- Route status replaces only this controller's entry for the parent; other controllers' entries are preserved
 - Prevents 409 Conflict errors from stale resourceVersion
 
 ```go
@@ -100,7 +101,7 @@ err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 
 - File: `pkg/controller/indexes.go`
 - Indexes Gateway by GatewayClassName
-- Indexes HTTPRoute/GRPCRoute by parent Gateway references
+- Routes are not indexed by parent Gateway: a route resolves its parents with direct `Get` calls (`resolveRouteParent`), and the TCPRoute Gateway watch lists routes
 
 ```go
 // Setup indexes at controller startup
@@ -258,8 +259,10 @@ func (e *PangolinAPIError) IsRetryable() bool {
 
 **Examples:**
 
-- Gateway: Checks if Pangolin site exists before creating
-- HTTPRoute: Checks if resource exists by subdomain before creating
+- Gateway: `pangolin.EnsureSite()` finds the site by name before creating
+- HTTPRoute: finds the hostname's resource by name before creating; adopts on a 409
+- GRPCRoute / TCPRoute: `ensureRouteResource()` adopts the route's resource by name if the label was lost, recreates it if it was deleted
+- Targets: `syncTargets()` creates only what is missing and deletes only what the route owns
 - Newt: Checks if Deployment exists before creating
 
 **Benefits:**

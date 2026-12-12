@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"github.com/dxas90/pangolin-gateway-controller/pkg/pangolin"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -38,7 +39,7 @@ func TestVerifyOrUpdateResource_NoDrift(t *testing.T) {
 		},
 	}
 
-	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", allResources, nil, log)
+	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", pangolin.ResourcesFromRaw(allResources), log)
 	assert.NoError(t, err)
 
 	// No events should be emitted
@@ -96,7 +97,7 @@ func TestVerifyOrUpdateResource_HeaderDrift(t *testing.T) {
 
 	mockClient.On("UpdateResource", ctx, "res-100", mock.AnythingOfType("map[string]interface {}")).Return(nil).Once()
 
-	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", allResources, nil, log)
+	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", pangolin.ResourcesFromRaw(allResources), log)
 	assert.NoError(t, err)
 
 	// DriftDetected event should be emitted
@@ -141,7 +142,7 @@ func TestVerifyOrUpdateResource_SSODrift(t *testing.T) {
 
 	mockClient.On("DisableSSO", ctx, "res-100").Return(nil).Once()
 
-	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", allResources, nil, log)
+	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", pangolin.ResourcesFromRaw(allResources), log)
 	assert.NoError(t, err)
 
 	// DriftDetected event
@@ -201,7 +202,7 @@ func TestVerifyOrUpdateResource_BothHeaderAndSSODrift(t *testing.T) {
 	mockClient.On("UpdateResource", ctx, "res-100", mock.AnythingOfType("map[string]interface {}")).Return(nil).Once()
 	mockClient.On("DisableSSO", ctx, "res-100").Return(nil).Once()
 
-	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", allResources, nil, log)
+	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", pangolin.ResourcesFromRaw(allResources), log)
 	assert.NoError(t, err)
 
 	// DriftDetected event
@@ -238,7 +239,7 @@ func TestVerifyOrUpdateResource_ResourceDisappeared(t *testing.T) {
 		},
 	}
 
-	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", allResources, nil, log)
+	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", pangolin.ResourcesFromRaw(allResources), log)
 	assert.NoError(t, err) // non-fatal
 
 	// DriftDetected warning event
@@ -282,7 +283,7 @@ func TestVerifyOrUpdateResource_SSOAlreadyDisabled(t *testing.T) {
 		},
 	}
 
-	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", allResources, nil, log)
+	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", pangolin.ResourcesFromRaw(allResources), log)
 	assert.NoError(t, err)
 
 	// No events
@@ -314,7 +315,7 @@ func TestVerifyOrUpdateResource_EmptyResourceList(t *testing.T) {
 	// Empty list → resource disappeared
 	allResources := []map[string]interface{}{}
 
-	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", allResources, nil, log)
+	err := r.verifyOrUpdateResource(ctx, route, "res-100", "app.example.com", pangolin.ResourcesFromRaw(allResources), log)
 	assert.NoError(t, err) // non-fatal
 
 	// DriftDetected event expected

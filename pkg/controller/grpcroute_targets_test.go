@@ -68,7 +68,7 @@ func TestGRPCRoute_ReconcileTargets_CreatesTarget(t *testing.T) {
 		map[string]interface{}{"targetId": float64(1)}, nil,
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", nil, ctrl.Log.WithName("test"))
+	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
 	require.NoError(t, err)
 
 	// Verify the created target payload carries the correct values
@@ -115,7 +115,7 @@ func TestGRPCRoute_ReconcileTargets_IdempotentSkip(t *testing.T) {
 	}
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return(existing, nil)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", nil, ctrl.Log.WithName("test"))
+	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
 	require.NoError(t, err)
 
 	mockClient.AssertNotCalled(t, "CreateTargetRaw")
@@ -148,7 +148,7 @@ func TestGRPCRoute_ReconcileTargets_CreateError(t *testing.T) {
 		nil, errors.New("pangolin 500"),
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", nil, ctrl.Log.WithName("test"))
+	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to create target")
 }
@@ -178,7 +178,7 @@ func TestGRPCRoute_ReconcileTargets_InvalidSiteID(t *testing.T) {
 	// ListTargetsRaw is called before the siteID parse in the GRPC implementation.
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return([]map[string]interface{}{}, nil)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "not-a-number", nil, ctrl.Log.WithName("test"))
+	err := r.reconcileTargets(ctx, route, "res-1", "not-a-number", ctrl.Log.WithName("test"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid site ID")
 }
@@ -202,7 +202,7 @@ func TestGRPCRoute_ReconcileTargets_ServiceNotFound(t *testing.T) {
 
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return([]map[string]interface{}{}, nil)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", nil, ctrl.Log.WithName("test"))
+	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to get service")
 }
@@ -231,7 +231,7 @@ func TestGRPCRoute_ReconcileTargets_HeadlessService(t *testing.T) {
 
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return([]map[string]interface{}{}, nil)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", nil, ctrl.Log.WithName("test"))
+	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has no ClusterIP")
 }
@@ -260,7 +260,7 @@ func TestGRPCRoute_ReconcileTargets_ListTargetsError(t *testing.T) {
 
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return(nil, errors.New("api down"))
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", nil, ctrl.Log.WithName("test"))
+	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to list existing targets")
 }

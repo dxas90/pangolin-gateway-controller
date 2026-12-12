@@ -4,7 +4,7 @@
 
 This is a **Kubernetes Gateway API controller** written in Go that bridges Kubernetes Gateway/HTTPRoute resources with the Pangolin platform's access management API.
 
-### Core Components (5-tier reconciliation model)
+### Core Components
 
 1. **Pangolin Client** (`pkg/pangolin/client.go`): REST API wrapper for Pangolin Integration API
    - Manages Sites and Resources via Integration API (self-hosted Pangolin)
@@ -47,11 +47,15 @@ This is a **Kubernetes Gateway API controller** written in Go that bridges Kuber
 
 5. **GRPCRoute Reconciler** (`pkg/controller/grpcroute_controller.go`):
    - Watches `GRPCRoute` resources for TCP/UDP services
-   - Creates Pangolin resources with `http:false` and `protocol:"tcp"|"udp"`
+   - Creates Pangolin resources with `mode: "tcp"|"udp"` (canonical since Pangolin 1.19.x)
    - Uses annotation `gateway.pangolin.net/protocol` to specify tcp or udp (default: tcp)
-   - Same target/resource management as HTTPRoute
+   - One resource per route (`{namespace}-{name}`), bound by the `resource-id` label
    - Periodic reconciliation every 5 minutes
    - Auto-recreates resource if deleted from Pangolin
+
+6. **TCPRoute Reconciler** (`pkg/controller/tcproute_controller.go`):
+   - One `mode: "tcp"` resource per route (`tcp-{namespace}-{name}`); `proxyPort` from the Gateway's TCP listener
+   - Programs the first parent of ours; reports `ResolvedRefs`; checks ReferenceGrant for cross-namespace Services
 
 ### Data Flow Pattern
 
@@ -121,25 +125,31 @@ make deploy IMG=pangolin-gateway-controller:latest
 
 ### Resource Idempotency Pattern
 ```go
-// HTTPRoute controller checks for existing resources BEFORE creating
-func (r *HTTPRouteReconciler) findExistingResourceBySubdomain(ctx, hostname, log) (string, error) {
-    // 1. List all resources via ListResources()
-    // 2. Match by resource name field (full hostname like "test.dev0ps.me")
-    // 3. Return resourceID if found, empty string if not
-}
-
-// In reconcileHTTPRoute:
-resourceID, _ := r.findExistingResourceBySubdomain(ctx, hostname, log)
-if resourceID == "" {
-    // Create new resource using hostname as name
-    resourceID = r.createPangolinResourceForHostname(ctx, route, gateway, hostname, hostname, log)
-} else {
-    // Use existing resource (shared across HTTPRoutes)
+// One snapshot per reconcile, with typed lookups
+resources, err := pangolin.FetchResources(ctx, r.PangolinClient)
+existing, found := resources.ByName(hostname)     // HTTPRoute: resource is named after the hostname
+if !found {
+    // Creates the resource; on a 409 from a concurrent reconcile, adopts the existing one
+    resourceID, adopted, err := pangolin.CreateOrAdoptResource(ctx, r.PangolinClient, spec)
 }
 ```
 - **Why**: One Pangolin resource per hostname, shared by multiple HTTPRoutes with same hostname
 - **Pattern**: Check existence by resource name (full hostname), not K8s labels
-- Resources no longer stored in HTTPRoute labels (they're shared)
+- HTTPRoute resources are not stored in route labels (they're shared)
+- GRPCRoute/TCPRoute have one resource each, bound by the `gateway.pangolin.net/resource-id`
+  label; use `ensureRouteResource()` (adopts by name if the label is lost, recreates if deleted)
+- Don't parse `resourceId` out of raw maps: IDs are JSON `float64` and `%v` renders large ones as `1e+06`
+
+### Shared Modules (use these, don't re-implement)
+- `pkg/controller/route_lifecycle.go`: `runRoute` (Reconcile shell for all route kinds),
+  `resolveRouteParent` (parent Gateway + GatewayClass filter + site ID), `writeParentStatus`
+- `pkg/controller/target_set.go`: `syncTargets` / `releaseTargets` — the only code that creates
+  or deletes targets. Ownership: `ownsWholeResource()` (GRPC/TCP) or `ownsPaths(...)` (HTTP)
+- `pkg/controller/backend.go`: backendRef → Service → ClusterIP
+- `pkg/controller/gateway_site.go`: site name, site-ID label, newt Secret keys, site invalidation
+- `pkg/pangolin/resources.go`, `sites.go`: `FetchResources`, `CreateOrAdoptResource`,
+  `DeleteResourceIfExists`, `EnsureSite`, `FindSite`, `DeleteSiteIfExists`, `IsSiteGone`
+- Vocabulary: see `GLOSSARY.md`
 
 ### Site Naming & Deletion
 - Sites named `pgc-{gateway-name}` (not namespace-based)
@@ -332,22 +342,22 @@ Served at `pangolin.example.com/api/v1` (session cookie auth). **Not accessible 
 
 ## Common Pitfalls
 
-1. **Missing GatewayClass filter**: Always check `gateway.Spec.GatewayClassName == r.ControllerClass`
-2. **Credential loss**: CreateSite doesn't return credentials - preserve from PickSiteDefaults response
+1. **Missing GatewayClass filter**: Gateway/Newt reconcilers check `gateway.Spec.GatewayClassName == r.ControllerClass`; route reconcilers must resolve parents with `resolveRouteParent()`
+2. **Credential loss**: CreateSite doesn't return credentials - use `pangolin.EnsureSite()` and write the Secret only when it reports `created`
 3. **Wrong endpoint for newt**: Newt connects to `pangolin.example.com`, not `api.example.com/v1`
 4. **Finalizer deadlock**: Remove finalizer AFTER cleaning up Pangolin resources, not before
-5. **Service FQDN**: Always use cluster DNS format: `{service}.{namespace}.svc.cluster.local`
+5. **Service ClusterIP**: Targets use the Service's ClusterIP, not a DNS name (newt may not resolve cluster DNS)
 6. **RBAC permissions**: Need Secrets, Deployments, Services - not just Gateway API resources
 7. **Newt container capabilities**: Requires `NET_ADMIN` for WireGuard tunnel creation
 8. **Resource existence**: Always check `ListResources()` before creating to avoid 409 conflicts
 9. **Controller name conflicts**: Multiple controllers watching same resource need unique names via `.Named()`
 10. **Port mismatches**: Container images have default ports (nginx:80, not 8080) - must match service targetPort
-11. **Shared resource deletion loops**: When multiple HTTPRoutes share a resource, only delete targets matching current HTTPRoute's paths
+11. **Shared resource deletion loops**: When multiple HTTPRoutes share a resource, only delete targets matching current HTTPRoute's paths — on reconcile and on delete. Pangolin targets have no labels; go through `syncTargets`/`releaseTargets`
 12. **Invalid hostnames**: Filter hostnames that don't match Pangolin domains to prevent resources like "test.example.com.dev0ps.me"
 
 ## Key Files Reference
-- Entry point: `cmd/controller/main.go` (controller-runtime setup with all 3 reconcilers)
-- Constants: `pkg/controller/gateway_controller.go:23-30` (finalizer names, labels)
+- Entry point: `cmd/controller/main.go` (controller-runtime setup with all reconcilers)
+- Constants: `pkg/controller/gateway_controller.go` (finalizer names, labels)
 - API types: `pkg/pangolin/client.go:36-140` (Site, SiteDefaults structs)
 - Config logic: `pkg/config/config.go:145-165` (newt endpoint auto-derivation)
 - Newt deployment: `pkg/controller/newt_controller.go:180-280` (Secret, Deployment, Service builders)

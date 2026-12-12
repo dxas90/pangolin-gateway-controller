@@ -438,6 +438,7 @@ func (s *IntegrationTestSuite) TestEndToEnd_GRPCRouteReconciliation() {
 		"port":     float64(5432),
 	}
 
+	s.mockPangolin.On("ListResources", testutil.MockAnything).Return([]map[string]interface{}{}, nil).Maybe()
 	s.mockPangolin.On("ListDomains", testutil.MockAnything).Return(domains, nil).Maybe()
 	s.mockPangolin.On("CreateResource", testutil.MockAnything, testutil.MockAnything).Return(resource, nil).Once()
 	s.mockPangolin.On("ListTargetsRaw", testutil.MockAnything, "resource-789").Return([]map[string]interface{}{}, nil).Once()

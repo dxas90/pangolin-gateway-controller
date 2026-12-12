@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Deleting an HTTPRoute no longer removes the targets of other HTTPRoutes sharing the same hostname. Delete now releases only the targets on the route's own rule paths, the same ownership rule reconcile uses. The previous check looked for ownership labels on targets, which Pangolin targets do not have
+- GRPCRoute: targets for backends removed from the route are now deleted
+- Gateway: when a site is recreated and a site of the same name already exists in Pangolin, the newt credentials Secret is no longer overwritten with empty values and newt is no longer restarted
+- HTTPRoute and GRPCRoute now ignore parent Gateways of another GatewayClass (and non-Gateway parentRefs) instead of programming them; no status is written for such parents
+- GRPCRoute: a route that lost its `resource-id` label adopts its existing Pangolin resource instead of creating a duplicate
+- Resource IDs of 1,000,000 and above are no longer rendered in exponent form
+- A route listing the same backend endpoint twice creates one target, not two
+
+### Changed
+
+- HTTPRoute, GRPCRoute and TCPRoute share one route lifecycle (`route_lifecycle.go`), one target sync (`target_set.go`), one backend resolver (`backend.go`); Gateway and Newt share the Gateway site binding (`gateway_site.go`)
+- Controllers use typed Pangolin functions (`pangolin.FetchResources`, `CreateOrAdoptResource`, `DeleteResourceIfExists`, `EnsureSite`, `FindSite`, `DeleteSiteIfExists`, `IsSiteGone`) instead of parsing raw response maps
+- HTTPRoute and GRPCRoute status entries are keyed by controller name and full parentRef (namespace, name, sectionName, port), and no longer overwrite another controller's entry for the same Gateway. `observedGeneration` is the generation that was reconciled
+- A disabled target is replaced for every route kind (previously TCPRoute only)
+- On HTTPRoute delete, targets without a path are left in place along with their resource: the controller never creates such targets
+- GRPCRoute and TCPRoute create conflicts (409) now adopt the existing resource (previously HTTPRoute only)
+- `TargetCreated` events for HTTPRoute no longer include the rule index
+
+### Removed
+
+- Unused client methods `CreateTarget`, `ListTargets`, `CreateRule`, `ListRules`, `DeleteRule`, `SetResourceRoles`, and the unused `Target` type
+- Unused `NewtReconciler.PangolinClient` and `NewtReconciler.PangolinBaseURL` fields
+
+### Added
+
+- `testutil.FakePangolin`, an in-memory Pangolin for state-based controller tests
+- `GLOSSARY.md`
+
 ## [0.2.0] - 2026-10-07
 
 ### Changed

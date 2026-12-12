@@ -211,8 +211,6 @@ func main() {
 		Client:          mgr.GetClient(),
 		Log:             ctrl.Log.WithName("controllers").WithName("Newt"),
 		Scheme:          mgr.GetScheme(),
-		PangolinClient:  pangolinClient,
-		PangolinBaseURL: cfg.Pangolin.BaseURL,
 		NewtEndpoint:    cfg.Controller.NewtEndpoint,
 		NewtImage:       cfg.Controller.NewtImage,
 		ControllerClass: cfg.Controller.GatewayClassName,

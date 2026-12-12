@@ -1,0 +1,451 @@
+package controller
+
+import (
+	"testing"
+
+	"github.com/dxas90/pangolin-gateway-controller/pkg/pangolin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
+)
+
+// Corner cases of the route lifecycle, driven through Reconcile like the
+// tests in route_lifecycle_test.go: partial failures and retries, backends
+// that cannot be used, and state that changed behind the controller's back.
+
+func weighted(ref gatewayv1.BackendRef, weight int32) gatewayv1.BackendRef {
+	ref.Weight = &weight
+	return ref
+}
+
+func (w *routeWorld) tcpResolvedRefs(name string) *metav1.Condition {
+	w.t.Helper()
+	route := &gatewayv1.TCPRoute{}
+	w.get(name, route)
+	return condition(route.Status.Parents, 0, gatewayv1.RouteConditionResolvedRefs)
+}
+
+func TestRouteCorners_UnknownRouteIsANoOp(t *testing.T) {
+	w := newRouteWorld(t)
+
+	for name, reconcile := range map[string]func() error{
+		"http": func() error { _, err := w.http.Reconcile(w.ctx, request("nope")); return err },
+		"grpc": func() error { _, err := w.grpc.Reconcile(w.ctx, request("nope")); return err },
+		"tcp":  func() error { _, err := w.tcp.Reconcile(w.ctx, request("nope")); return err },
+	} {
+		require.NoError(t, reconcile(), name)
+	}
+	assert.Zero(t, w.fp.Calls("ListResources")+w.fp.Calls("CreateResource"))
+}
+
+// --- partial failure and retry ------------------------------------------------
+
+func TestRouteCorners_TCPTargetFailureIsRetriedWithoutDuplicates(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("db", "10.0.0.5", 5432),
+		tcpRoute("pg", "db", parent("gw")),
+	)
+	w.fp.FailOn("CreateTargetRaw", &pangolin.APIError{StatusCode: 500, Message: "boom"})
+	_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+	require.Error(t, err)
+
+	w.fp.FailOn("CreateTargetRaw", nil)
+	for i := 0; i < 2; i++ {
+		_, err = w.tcp.Reconcile(w.ctx, request("pg"))
+		require.NoError(t, err)
+	}
+
+	assert.Len(t, w.fp.Resources(), 1, "the resource made before the failure is reused")
+	res, _ := w.resourceNamed("tcp-default-pg")
+	assert.Equal(t, []string{"10.0.0.5:5432"}, endpoints(w.fp, res.ID))
+}
+
+func TestRouteCorners_TCPResourceFailureIsRetried(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("db", "10.0.0.5", 5432),
+		tcpRoute("pg", "db", parent("gw")),
+	)
+	w.fp.FailOn("CreateResource", &pangolin.APIError{StatusCode: 500, Message: "boom"})
+	_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+	require.Error(t, err)
+	assert.Empty(t, w.fp.Resources())
+	route := &gatewayv1.TCPRoute{}
+	w.get("pg", route)
+	assert.Equal(t, metav1.ConditionFalse, condition(route.Status.Parents, 0, gatewayv1.RouteConditionAccepted).Status)
+
+	w.fp.FailOn("CreateResource", nil)
+	_, err = w.tcp.Reconcile(w.ctx, request("pg"))
+	require.NoError(t, err)
+	w.get("pg", route)
+	assert.Equal(t, metav1.ConditionTrue, condition(route.Status.Parents, 0, gatewayv1.RouteConditionAccepted).Status)
+	assert.Len(t, w.fp.Resources(), 1)
+}
+
+func TestRouteCorners_TCPListFailureDoesNotCreateADuplicateResource(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("db", "10.0.0.5", 5432),
+		tcpRoute("pg", "db", parent("gw")),
+	)
+	_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+	require.NoError(t, err)
+
+	w.fp.FailOn("ListResources", &pangolin.APIError{StatusCode: 502, Message: "bad gateway"})
+	_, err = w.tcp.Reconcile(w.ctx, request("pg"))
+	require.Error(t, err, "an unverifiable resource is an error, not a reason to recreate")
+	w.fp.FailOn("ListResources", nil)
+
+	assert.Len(t, w.fp.Resources(), 1)
+}
+
+func TestRouteCorners_GRPCDeleteKeepsFinalizerWhilePangolinFails(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("svc", "10.0.0.9", 9000),
+		grpcRoute("rpc", "svc", parent("gw")),
+	)
+	_, err := w.grpc.Reconcile(w.ctx, request("rpc"))
+	require.NoError(t, err)
+	route := &gatewayv1.GRPCRoute{}
+	w.get("rpc", route)
+	require.NoError(t, w.k8s.Delete(w.ctx, route))
+
+	w.fp.FailOn("DeleteResource", &pangolin.APIError{StatusCode: 503, Message: "unavailable"})
+	_, err = w.grpc.Reconcile(w.ctx, request("rpc"))
+	require.Error(t, err)
+	w.get("rpc", route)
+	assert.Contains(t, route.Finalizers, FinalizerName)
+
+	w.fp.FailOn("DeleteResource", nil)
+	_, err = w.grpc.Reconcile(w.ctx, request("rpc"))
+	require.NoError(t, err)
+	assert.Empty(t, w.fp.Resources())
+	err = w.k8s.Get(w.ctx, types.NamespacedName{Name: "rpc", Namespace: lifecycleNS}, &gatewayv1.GRPCRoute{})
+	assert.True(t, apierrors.IsNotFound(err))
+}
+
+func TestRouteCorners_HTTPDeleteToleratesResourceAlreadyGone(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		httpRoute("site", "app.example.com", "/", "web", parent("gw")),
+	)
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	res, ok := w.resourceNamed("app.example.com")
+	require.True(t, ok)
+	require.NoError(t, w.fp.DeleteResource(w.ctx, res.ID))
+
+	route := &gatewayv1.HTTPRoute{}
+	w.get("site", route)
+	require.NoError(t, w.k8s.Delete(w.ctx, route))
+	_, err = w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	err = w.k8s.Get(w.ctx, types.NamespacedName{Name: "site", Namespace: lifecycleNS}, &gatewayv1.HTTPRoute{})
+	assert.True(t, apierrors.IsNotFound(err))
+}
+
+func TestRouteCorners_DeleteBeforeFirstReconcileLeavesNothingBehind(t *testing.T) {
+	// A route that never got a Pangolin resource (its Gateway had no site)
+	// must still be deletable.
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, ""),
+		service("db", "10.0.0.5", 5432),
+		tcpRoute("pg", "db", parent("gw")),
+	)
+	_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+	require.NoError(t, err)
+
+	route := &gatewayv1.TCPRoute{}
+	if err := w.k8s.Get(w.ctx, types.NamespacedName{Name: "pg", Namespace: lifecycleNS}, route); err == nil {
+		require.NoError(t, w.k8s.Delete(w.ctx, route))
+		_, err = w.tcp.Reconcile(w.ctx, request("pg"))
+		require.NoError(t, err)
+	}
+	err = w.k8s.Get(w.ctx, types.NamespacedName{Name: "pg", Namespace: lifecycleNS}, &gatewayv1.TCPRoute{})
+	assert.True(t, apierrors.IsNotFound(err))
+	assert.Empty(t, w.fp.Resources())
+}
+
+// --- backends that cannot be used ----------------------------------------------
+
+func TestRouteCorners_TCPCrossNamespaceBackendNeedsReferenceGrant(t *testing.T) {
+	other := &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{Name: "db", Namespace: "data"},
+		Spec: corev1.ServiceSpec{
+			ClusterIP: "10.0.9.9",
+			Ports:     []corev1.ServicePort{{Port: 5432, Protocol: corev1.ProtocolTCP}},
+		},
+	}
+	route := tcpRoute("pg", "db", parent("gw"))
+	ns := gatewayv1.Namespace("data")
+	route.Spec.Rules[0].BackendRefs[0].Namespace = &ns
+	w := newRouteWorld(t, gatewayWith("gw", lifecycleClass, "42"), other, route)
+
+	_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+	require.NoError(t, err)
+	res, _ := w.resourceNamed("tcp-default-pg")
+	assert.Empty(t, w.fp.Targets(res.ID), "no grant, no target")
+	resolved := w.tcpResolvedRefs("pg")
+	assert.Equal(t, metav1.ConditionFalse, resolved.Status)
+	assert.Equal(t, string(gatewayv1.RouteReasonRefNotPermitted), resolved.Reason)
+
+	grant := &gatewayv1beta1.ReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-default", Namespace: "data"},
+		Spec: gatewayv1beta1.ReferenceGrantSpec{
+			From: []gatewayv1beta1.ReferenceGrantFrom{{Group: gatewayv1.GroupName, Kind: "TCPRoute", Namespace: lifecycleNS}},
+			To:   []gatewayv1beta1.ReferenceGrantTo{{Group: "", Kind: "Service"}},
+		},
+	}
+	require.NoError(t, w.k8s.Create(w.ctx, grant))
+	_, err = w.tcp.Reconcile(w.ctx, request("pg"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.0.9.9:5432"}, endpoints(w.fp, res.ID))
+	assert.Equal(t, metav1.ConditionTrue, w.tcpResolvedRefs("pg").Status)
+
+	// Revoking the grant takes the target away again.
+	require.NoError(t, w.k8s.Delete(w.ctx, grant))
+	_, err = w.tcp.Reconcile(w.ctx, request("pg"))
+	require.NoError(t, err)
+	assert.Empty(t, w.fp.Targets(res.ID))
+}
+
+func TestRouteCorners_TCPBackendWeights(t *testing.T) {
+	newWorld := func(refs ...gatewayv1.BackendRef) *routeWorld {
+		route := tcpRoute("pg", "db", parent("gw"))
+		route.Spec.Rules[0].BackendRefs = refs
+		return newRouteWorld(t,
+			gatewayWith("gw", lifecycleClass, "42"),
+			service("db", "10.0.0.5", 5432),
+			service("db2", "10.0.0.6", 5432),
+			route,
+		)
+	}
+
+	t.Run("unequal weights are rejected", func(t *testing.T) {
+		w := newWorld(weighted(backend("db", 5432), 80), weighted(backend("db2", 5432), 20))
+		_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+		require.NoError(t, err)
+		res, _ := w.resourceNamed("tcp-default-pg")
+		assert.Empty(t, w.fp.Targets(res.ID))
+		assert.Equal(t, "UnsupportedValue", w.tcpResolvedRefs("pg").Reason)
+	})
+
+	t.Run("equal weights serve both backends", func(t *testing.T) {
+		w := newWorld(weighted(backend("db", 5432), 50), weighted(backend("db2", 5432), 50))
+		_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+		require.NoError(t, err)
+		res, _ := w.resourceNamed("tcp-default-pg")
+		assert.Equal(t, []string{"10.0.0.5:5432", "10.0.0.6:5432"}, endpoints(w.fp, res.ID))
+		assert.Equal(t, metav1.ConditionTrue, w.tcpResolvedRefs("pg").Status)
+	})
+
+	t.Run("a zero-weight backend gets no target", func(t *testing.T) {
+		w := newWorld(weighted(backend("db", 5432), 1), weighted(backend("db2", 5432), 0))
+		_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+		require.NoError(t, err)
+		res, _ := w.resourceNamed("tcp-default-pg")
+		assert.Equal(t, []string{"10.0.0.5:5432"}, endpoints(w.fp, res.ID))
+	})
+}
+
+func TestRouteCorners_TCPBackendThatCannotCarryTraffic(t *testing.T) {
+	cases := map[string]struct {
+		svc    *corev1.Service
+		reason string
+	}{
+		"headless Service": {
+			svc:    service("db", corev1.ClusterIPNone, 5432),
+			reason: string(gatewayv1.RouteReasonBackendNotFound),
+		},
+		"Service without the port": {
+			svc:    service("db", "10.0.0.5", 9999),
+			reason: string(gatewayv1.RouteReasonBackendNotFound),
+		},
+		"UDP-only port": {
+			svc: func() *corev1.Service {
+				s := service("db", "10.0.0.5", 5432)
+				s.Spec.Ports[0].Protocol = corev1.ProtocolUDP
+				return s
+			}(),
+			reason: string(gatewayv1.RouteReasonBackendNotFound),
+		},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := newRouteWorld(t, gatewayWith("gw", lifecycleClass, "42"), tc.svc, tcpRoute("pg", "db", parent("gw")))
+			_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+			require.NoError(t, err)
+			res, ok := w.resourceNamed("tcp-default-pg")
+			require.True(t, ok)
+			assert.Empty(t, w.fp.Targets(res.ID))
+			resolved := w.tcpResolvedRefs("pg")
+			assert.Equal(t, metav1.ConditionFalse, resolved.Status)
+			assert.Equal(t, tc.reason, resolved.Reason)
+		})
+	}
+}
+
+func TestRouteCorners_TCPOneBadBackendDoesNotBlockTheOthers(t *testing.T) {
+	route := tcpRoute("pg", "db", parent("gw"))
+	route.Spec.Rules[0].BackendRefs = append(route.Spec.Rules[0].BackendRefs, backend("missing", 5432))
+	w := newRouteWorld(t, gatewayWith("gw", lifecycleClass, "42"), service("db", "10.0.0.5", 5432), route)
+
+	_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+	require.NoError(t, err)
+	res, _ := w.resourceNamed("tcp-default-pg")
+	assert.Equal(t, []string{"10.0.0.5:5432"}, endpoints(w.fp, res.ID))
+	assert.Equal(t, metav1.ConditionFalse, w.tcpResolvedRefs("pg").Status)
+}
+
+// --- state changed behind the controller's back ----------------------------------
+
+func TestRouteCorners_TCPDisabledAndForeignTargetsAreCorrected(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("db", "10.0.0.5", 5432),
+		tcpRoute("pg", "db", parent("gw")),
+	)
+	_, err := w.tcp.Reconcile(w.ctx, request("pg"))
+	require.NoError(t, err)
+	res, _ := w.resourceNamed("tcp-default-pg")
+
+	// Someone disables our target and adds one by hand.
+	for _, tgt := range w.fp.Targets(res.ID) {
+		require.NoError(t, w.fp.DeleteTarget(w.ctx, numericToString(tgt["targetId"])))
+	}
+	w.fp.SeedTarget(res.ID, map[string]interface{}{"ip": "10.0.0.5", "port": 5432, "siteId": 42, "enabled": false})
+	w.fp.SeedTarget(res.ID, map[string]interface{}{"ip": "192.168.1.1", "port": 22, "siteId": 42, "enabled": true})
+
+	_, err = w.tcp.Reconcile(w.ctx, request("pg"))
+	require.NoError(t, err)
+	targets := w.fp.Targets(res.ID)
+	require.Len(t, targets, 1)
+	assert.Equal(t, "10.0.0.5", targets[0]["ip"])
+	assert.NotEqual(t, false, targets[0]["enabled"])
+}
+
+func TestRouteCorners_HTTPServiceIPChangeReplacesTheTarget(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		httpRoute("site", "app.example.com", "/", "web", parent("gw")),
+	)
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+
+	// The Service is recreated and gets a new ClusterIP.
+	svc := &corev1.Service{}
+	w.get("web", svc)
+	require.NoError(t, w.k8s.Delete(w.ctx, svc))
+	require.NoError(t, w.k8s.Create(w.ctx, service("web", "10.0.0.77", 80)))
+
+	_, err = w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	res, _ := w.resourceNamed("app.example.com")
+	assert.Equal(t, []string{"10.0.0.77:80 /"}, endpoints(w.fp, res.ID))
+}
+
+func TestRouteCorners_HTTPHostnameOutsidePangolinDomainsIsNotProgrammed(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		httpRoute("site", "app.not-ours.org", "/", "web", parent("gw")),
+	)
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	assert.Empty(t, w.fp.Resources())
+}
+
+func TestRouteCorners_HTTPMixedHostnamesProgramOnlyTheValidOnes(t *testing.T) {
+	route := httpRoute("site", "app.example.com", "/", "web", parent("gw"))
+	route.Spec.Hostnames = append(route.Spec.Hostnames, "app.not-ours.org")
+	w := newRouteWorld(t, gatewayWith("gw", lifecycleClass, "42"), service("web", "10.0.0.1", 80), route)
+
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	require.Len(t, w.fp.Resources(), 1)
+	_, ok := w.resourceNamed("app.example.com")
+	assert.True(t, ok)
+}
+
+func TestRouteCorners_HTTPPathChangeMovesTheTarget(t *testing.T) {
+	// Known gap, present before the shared modules too: an HTTPRoute keeps no
+	// record of what it programmed, so state for a path or hostname that was
+	// edited out of the spec stays in Pangolin. See IMPROVEMENTS.md.
+	t.Skip("known gap: HTTPRoute does not remember previously programmed hostnames/paths")
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		httpRoute("site", "app.example.com", "/old", "web", parent("gw")),
+	)
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+
+	route := &gatewayv1.HTTPRoute{}
+	w.get("site", route)
+	newPath := "/new"
+	route.Spec.Rules[0].Matches[0].Path.Value = &newPath
+	require.NoError(t, w.k8s.Update(w.ctx, route))
+	_, err = w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+
+	res, _ := w.resourceNamed("app.example.com")
+	assert.Equal(t, []string{"10.0.0.1:80 /new"}, endpoints(w.fp, res.ID))
+}
+
+func TestRouteCorners_GRPCAndTCPRoutesOfTheSameNameDoNotCollide(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("db", "10.0.0.5", 5432),
+		service("svc", "10.0.0.9", 9000),
+		tcpRoute("same", "db", parent("gw")),
+	)
+	require.NoError(t, w.k8s.Create(w.ctx, grpcRoute("same", "svc", parent("gw"))))
+
+	_, err := w.tcp.Reconcile(w.ctx, request("same"))
+	require.NoError(t, err)
+	_, err = w.grpc.Reconcile(w.ctx, request("same"))
+	require.NoError(t, err)
+	assert.Len(t, w.fp.Resources(), 2)
+
+	// Deleting one leaves the other's resource alone.
+	tcp := &gatewayv1.TCPRoute{}
+	w.get("same", tcp)
+	require.NoError(t, w.k8s.Delete(w.ctx, tcp))
+	_, err = w.tcp.Reconcile(w.ctx, request("same"))
+	require.NoError(t, err)
+	_, ok := w.resourceNamed("default-same")
+	assert.True(t, ok, "the GRPCRoute's resource survives")
+	assert.Len(t, w.fp.Resources(), 1)
+}
+
+func TestRouteCorners_HTTPHostnameRemovedReleasesItsResource(t *testing.T) {
+	// Known gap, present before the shared modules too: an HTTPRoute keeps no
+	// record of what it programmed, so state for a path or hostname that was
+	// edited out of the spec stays in Pangolin. See IMPROVEMENTS.md.
+	t.Skip("known gap: HTTPRoute does not remember previously programmed hostnames/paths")
+	route := httpRoute("site", "app.example.com", "/", "web", parent("gw"))
+	route.Spec.Hostnames = append(route.Spec.Hostnames, "old.example.com")
+	w := newRouteWorld(t, gatewayWith("gw", lifecycleClass, "42"), service("web", "10.0.0.1", 80), route)
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	require.Len(t, w.fp.Resources(), 2)
+
+	live := &gatewayv1.HTTPRoute{}
+	w.get("site", live)
+	live.Spec.Hostnames = []gatewayv1.Hostname{"app.example.com"}
+	require.NoError(t, w.k8s.Update(w.ctx, live))
+	_, err = w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+
+	_, ok := w.resourceNamed("old.example.com")
+	assert.False(t, ok)
+}

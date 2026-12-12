@@ -11,15 +11,12 @@ import (
 	"github.com/dxas90/pangolin-gateway-controller/pkg/pangolin"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
@@ -36,156 +33,60 @@ type HTTPRouteReconciler struct {
 
 // Reconcile implements the reconciliation logic for HTTPRoute resources
 func (r *HTTPRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
-	startTime := time.Now()
-	log := r.Log.WithValues("httproute", req.NamespacedName)
-	log.Info("Reconciling HTTPRoute")
-
-	// Track reconciliation duration
-	defer func() {
-		duration := time.Since(startTime).Seconds()
-		metrics.ReconcileDuration.WithLabelValues("httproute").Observe(duration)
-	}()
-
-	ctx, cancel := context.WithTimeout(ctx, ReconcileTimeout)
-	defer cancel()
-
-	route := &gatewayv1.HTTPRoute{}
-	if err := r.Get(ctx, req.NamespacedName, route); err != nil {
-		if errors.IsNotFound(err) {
-			log.V(1).Info("HTTPRoute resource not found, likely deleted")
-			metrics.ReconcileTotal.WithLabelValues("httproute", "not_found").Inc()
-			return ctrl.Result{}, nil
-		}
-		log.Error(err, "Failed to get HTTPRoute")
-		metrics.ReconcileTotal.WithLabelValues("httproute", "error").Inc()
-		return ctrl.Result{}, err
-	}
-
-	if !route.ObjectMeta.DeletionTimestamp.IsZero() {
-		result, err := r.handleDelete(ctx, route, log)
-		if err != nil {
-			metrics.ReconcileTotal.WithLabelValues("httproute", "error").Inc()
-		} else {
-			metrics.ReconcileTotal.WithLabelValues("httproute", "deleted").Inc()
-		}
-		return result, err
-	}
-
-	if !controllerutil.ContainsFinalizer(route, FinalizerName) {
-		original := route.DeepCopy()
-		controllerutil.AddFinalizer(route, FinalizerName)
-		if err := r.Patch(ctx, route, client.MergeFrom(original)); err != nil {
-			log.Error(err, "Failed to add finalizer")
-			metrics.ReconcileTotal.WithLabelValues("httproute", "error").Inc()
-			return ctrl.Result{}, err
-		}
-	}
-
-	result, err := r.reconcileHTTPRoute(ctx, route, log)
-	if err != nil {
-		metrics.ReconcileTotal.WithLabelValues("httproute", "error").Inc()
-	} else if result.RequeueAfter > 0 {
-		metrics.ReconcileTotal.WithLabelValues("httproute", "requeue").Inc()
-	} else {
-		metrics.ReconcileTotal.WithLabelValues("httproute", "success").Inc()
-	}
-	return result, err
+	return runRoute(ctx, r.Client, r.Log, req, httpRouteKind, routeSteps[*gatewayv1.HTTPRoute]{
+		Reconcile: r.reconcileHTTPRoute,
+		Release:   r.releaseHTTPRoute,
+		Observe: func(ctx context.Context, route *gatewayv1.HTTPRoute) {
+			var routes gatewayv1.HTTPRouteList
+			if err := r.List(ctx, &routes, client.InNamespace(route.Namespace)); err == nil {
+				metrics.HTTPRouteTotal.WithLabelValues(route.Namespace).Set(float64(len(routes.Items)))
+			}
+		},
+	})
 }
 
-// handleDelete handles the deletion of an HTTPRoute resource.
-// Only deletes targets belonging to this HTTPRoute, not the whole resource.
-// Deletes the resource only if no targets remain.
-func (r *HTTPRouteReconciler) handleDelete(ctx context.Context, route *gatewayv1.HTTPRoute, log logr.Logger) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(route, FinalizerName) {
-		return ctrl.Result{}, nil
-	}
-
+// releaseHTTPRoute removes a deleted HTTPRoute's state from Pangolin. An
+// HTTPRoute shares its hostnames' resources with other HTTPRoutes, so it
+// releases only the targets on its own rule paths, and deletes a resource only
+// once no targets remain on it.
+func (r *HTTPRouteReconciler) releaseHTTPRoute(ctx context.Context, route *gatewayv1.HTTPRoute, log logr.Logger) error {
 	log.Info("Deleting HTTPRoute targets from Pangolin")
 
 	// Fetch all resources once before the loop to avoid an N+1 ListResources call.
-	allResources, err := r.PangolinClient.ListResources(ctx)
+	resources, err := pangolin.FetchResources(ctx, r.PangolinClient)
 	if err != nil {
 		log.Error(err, "Failed to list Pangolin resources for deletion cleanup")
-		// Continue with an empty map — don't block deletion entirely.
-	}
-	resourcesByName := make(map[string]string)
-	for _, res := range allResources {
-		if name, ok := res["name"].(string); ok {
-			if id := fmt.Sprintf("%v", res["resourceId"]); id != "" && id != "<nil>" {
-				resourcesByName[name] = id
-			}
-		}
+		// Continue with no resources — don't block deletion entirely.
 	}
 
 	var deletionErrors []error
 
 	for _, hostname := range route.Spec.Hostnames {
-		select {
-		case <-ctx.Done():
-			return ctrl.Result{}, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
-		resourceID := resourcesByName[string(hostname)]
-		if resourceID == "" {
+		resource, found := resources.ByName(string(hostname))
+		if !found {
 			log.Info("Resource not found, skipping target deletion", "hostname", hostname)
 			continue
 		}
+		resourceID := resource.ID
 
-		existingTargets, err := r.PangolinClient.ListTargetsRaw(ctx, resourceID)
+		// Release only the targets on this route's paths: other HTTPRoutes may
+		// share the hostname's resource and keep their own targets.
+		released, err := releaseTargets(ctx, r.PangolinClient, resourceID, httpRouteOwnership(route), log)
 		if err != nil {
-			log.Error(err, "Failed to list targets for deletion", "resourceID", resourceID)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			log.Error(err, "Failed to release targets for deletion", "resourceID", resourceID)
 			continue
 		}
+		deletionErrors = append(deletionErrors, released.DeleteFailures...)
+		log.Info("Deleted targets for hostname", "hostname", hostname, "resourceID", resourceID, "count", len(released.Deleted))
 
-		var remainingTargets []map[string]interface{}
-		for _, target := range existingTargets {
-			select {
-			case <-ctx.Done():
-				return ctrl.Result{}, ctx.Err()
-			default:
-			}
-
-			targetIDFloat, ok := target["targetId"].(float64)
-			if !ok {
-				remainingTargets = append(remainingTargets, target)
-				continue
-			}
-			targetID := fmt.Sprintf("%.0f", targetIDFloat)
-
-			shouldDelete := false
-			if labels, ok := target["labels"].(map[string]interface{}); ok {
-				if routeName, ok := labels["gateway.pangolin.net/httproute-name"].(string); ok {
-					if routeNamespace, ok := labels["gateway.pangolin.net/httproute-namespace"].(string); ok {
-						if routeName == route.Name && routeNamespace == route.Namespace {
-							shouldDelete = true
-						}
-					}
-				}
-			} else {
-				// Legacy targets without labels - delete all for safety
-				shouldDelete = true
-				log.V(1).Info("Target has no ownership labels, deleting (legacy target)", "targetId", targetID)
-			}
-
-			if !shouldDelete {
-				log.V(1).Info("Skipping target from different HTTPRoute", "targetId", targetID)
-				remainingTargets = append(remainingTargets, target)
-				continue
-			}
-
-			log.Info("Deleting target", "targetId", targetID, "resourceID", resourceID, "hostname", hostname)
-			if err := r.PangolinClient.DeleteTarget(ctx, targetID); err != nil {
-				log.Error(err, "Failed to delete target", "targetId", targetID)
-				remainingTargets = append(remainingTargets, target)
-				deletionErrors = append(deletionErrors, fmt.Errorf("target %s: %w", targetID, err))
-			}
-		}
-
-		deletedCount := len(existingTargets) - len(remainingTargets)
-		log.Info("Deleted targets for hostname", "hostname", hostname, "resourceID", resourceID, "count", deletedCount)
-
-		if len(remainingTargets) == 0 {
+		if released.Remaining == 0 {
 			log.Info("No targets remain, deleting resource", "resourceID", resourceID, "hostname", hostname)
 			if err := r.PangolinClient.DeleteResource(ctx, resourceID); err != nil {
 				log.Error(err, "Failed to delete resource", "resourceID", resourceID)
@@ -198,17 +99,9 @@ func (r *HTTPRouteReconciler) handleDelete(ctx context.Context, route *gatewayv1
 
 	if len(deletionErrors) > 0 {
 		log.Info("Some Pangolin resources could not be deleted, will retry", "errorCount", len(deletionErrors))
-		return ctrl.Result{RequeueAfter: 30 * time.Second}, stderrors.Join(deletionErrors...)
+		return stderrors.Join(deletionErrors...)
 	}
-
-	original := route.DeepCopy()
-	controllerutil.RemoveFinalizer(route, FinalizerName)
-	if err := r.Patch(ctx, route, client.MergeFrom(original)); err != nil {
-		log.Error(err, "Failed to remove finalizer")
-		return ctrl.Result{}, err
-	}
-
-	return ctrl.Result{}, nil
+	return nil
 }
 
 // reconcileHTTPRoute reconciles the HTTPRoute with Pangolin
@@ -219,29 +112,22 @@ func (r *HTTPRouteReconciler) reconcileHTTPRoute(ctx context.Context, route *gat
 		return ctrl.Result{}, nil
 	}
 
-	parentRef := route.Spec.ParentRefs[0]
-	gatewayName := string(parentRef.Name)
-	gatewayNamespace := route.Namespace
-	if parentRef.Namespace != nil {
-		gatewayNamespace = string(*parentRef.Namespace)
-	}
-
-	gateway := &gatewayv1.Gateway{}
-	if err := r.Get(ctx, types.NamespacedName{
-		Name:      gatewayName,
-		Namespace: gatewayNamespace,
-	}, gateway); err != nil {
+	parent, state, err := resolveRouteParent(ctx, r.Client, route.Namespace, route.Spec.ParentRefs[0], gatewayClassOf(r.Config))
+	switch state {
+	case parentNotFound:
 		log.Error(err, "Failed to get parent Gateway")
 		r.updateRouteStatus(ctx, route, false, "ParentGatewayNotFound", "Parent gateway not found")
 		return ctrl.Result{RequeueAfter: 30 * time.Second}, err
-	}
-
-	siteIDStr := gateway.Labels[SiteIDLabel]
-	if siteIDStr == "" {
+	case parentNotOurs:
+		// Another implementation's Gateway: not ours to program or report on.
+		log.V(1).Info("Parent is not a Gateway of this controller's class, skipping")
+		return ctrl.Result{}, nil
+	case parentNotReady:
 		log.Info("Gateway does not have site ID yet")
 		r.updateRouteStatus(ctx, route, false, "GatewayNotReady", "Parent gateway is not ready")
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 	}
+	gateway, siteIDStr := parent.Gateway, parent.SiteID
 
 	if len(route.Spec.Hostnames) == 0 {
 		log.Info("No hostnames specified, cannot create resources")
@@ -256,27 +142,12 @@ func (r *HTTPRouteReconciler) reconcileHTTPRoute(ctx context.Context, route *gat
 	}
 
 	// Cache resource list once and build a name→resourceID map
-	allResources, err := r.PangolinClient.ListResources(ctx)
+	resources, err := pangolin.FetchResources(ctx, r.PangolinClient)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to list resources: %w", err)
 	}
 	// Update gauge with current total Pangolin resources
-	metrics.PangolinResources.Set(float64(len(allResources)))
-
-	// Update gauge with current HTTPRoute count in this namespace
-	var routeList gatewayv1.HTTPRouteList
-	if listErr := r.List(ctx, &routeList, client.InNamespace(route.Namespace)); listErr == nil {
-		metrics.HTTPRouteTotal.WithLabelValues(route.Namespace).Set(float64(len(routeList.Items)))
-	}
-
-	resourcesByName := make(map[string]string)
-	for _, res := range allResources {
-		if name, ok := res["name"].(string); ok {
-			if id := fmt.Sprintf("%v", res["resourceId"]); id != "" && id != "<nil>" {
-				resourcesByName[name] = id
-			}
-		}
-	}
+	metrics.PangolinResources.Set(float64(len(resources)))
 
 	processedHostnames := 0
 	for _, hostname := range route.Spec.Hostnames {
@@ -286,9 +157,12 @@ func (r *HTTPRouteReconciler) reconcileHTTPRoute(ctx context.Context, route *gat
 			continue
 		}
 
-		resourceID := r.findExistingResourceBySubdomainFromMap(string(hostname), resourcesByName)
+		// One Pangolin resource per hostname, named after it and shared by
+		// every HTTPRoute that lists the hostname.
+		existing, found := resources.ByName(string(hostname))
+		resourceID := existing.ID
 
-		if resourceID == "" {
+		if !found {
 			resourceName := string(hostname)
 			newResourceID, err := r.createPangolinResourceForHostname(ctx, route, string(hostname), resourceName, domains, log)
 			if err != nil {
@@ -303,7 +177,7 @@ func (r *HTTPRouteReconciler) reconcileHTTPRoute(ctx context.Context, route *gat
 		} else {
 			log.V(1).Info("Using existing Pangolin resource", "resourceID", resourceID, "hostname", hostname)
 			// Verify resource config matches desired state (drift detection)
-			if err := r.verifyOrUpdateResource(ctx, route, resourceID, string(hostname), allResources, domains, log); err != nil {
+			if err := r.verifyOrUpdateResource(ctx, route, resourceID, string(hostname), resources, log); err != nil {
 				log.Error(err, "Failed to verify resource drift", "resourceID", resourceID)
 				// Non-fatal: continue to target reconciliation
 			}
@@ -313,14 +187,8 @@ func (r *HTTPRouteReconciler) reconcileHTTPRoute(ctx context.Context, route *gat
 			// If the site was deleted in Pangolin, clear the site-id label on the
 			// parent Gateway. The gateway-site controller watches label changes via
 			// LabelChangedPredicate and will immediately recreate the site.
-			if isSiteGoneError(err) {
-				log.Info("Site deleted from Pangolin, clearing gateway site-id to trigger immediate recreation", "siteID", siteIDStr)
-				r.Recorder.Eventf(route, corev1.EventTypeWarning, "SiteGone", "Pangolin site %s was deleted; triggering gateway reconcile", siteIDStr)
-				original := gateway.DeepCopy()
-				delete(gateway.Labels, SiteIDLabel)
-				if patchErr := r.Patch(ctx, gateway, client.MergeFrom(original)); patchErr != nil {
-					log.Error(patchErr, "Failed to clear gateway site-id label")
-				}
+			if pangolin.IsSiteGone(err) {
+				invalidateGatewaySite(ctx, r.Client, r.Recorder, route, gateway, log)
 				r.updateRouteStatus(ctx, route, false, "SiteGone", "Parent gateway site was deleted; waiting for recreation")
 				return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 			}

@@ -56,8 +56,6 @@ type NewtReconciler struct {
 	client.Client
 	Scheme          *runtime.Scheme
 	Log             logr.Logger
-	PangolinClient  pangolin.ClientInterface
-	PangolinBaseURL string
 	NewtEndpoint    string
 	NewtImage       string
 	ControllerClass string
@@ -109,21 +107,20 @@ func (r *NewtReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	}
 
 	// Check if gateway has a site ID
-	siteID := gateway.Labels[SiteIDLabel]
-	if siteID == "" {
+	if gatewaySiteID(&gateway) == "" {
 		log.Info("Gateway does not have site ID yet, skipping newt deployment")
 		metrics.ReconcileTotal.WithLabelValues("newt", "skipped").Inc()
 		return ctrl.Result{}, nil
 	}
 
 	// Get newt credentials from Secret
-	secretName := fmt.Sprintf("%s-newt-cred", gateway.Name)
+	secretName := newtCredentialsSecretName(&gateway)
 	secret := &corev1.Secret{}
 	if err := r.Get(ctx, client.ObjectKey{Namespace: gateway.Namespace, Name: secretName}, secret); err != nil {
 		if errors.IsNotFound(err) {
 			log.Info("Newt credentials secret not found yet, will retry")
 			metrics.ReconcileTotal.WithLabelValues("newt", "requeue").Inc()
-			r.Recorder.Eventf(&gateway, corev1.EventTypeWarning, "CredentialsNotFound", "Newt credentials secret %s-newt-cred not found, will retry", gateway.Name)
+			r.Recorder.Eventf(&gateway, corev1.EventTypeWarning, "CredentialsNotFound", "Newt credentials secret %s not found, will retry", secretName)
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
 		log.Error(err, "Failed to get newt credentials secret")
@@ -133,8 +130,8 @@ func (r *NewtReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	// Build site object from secret
 	site := &pangolin.Site{
-		NewtID: string(secret.Data["NEWT_ID"]),
-		Secret: string(secret.Data["NEWT_SECRET"]),
+		NewtID: string(secret.Data[newtIDKey]),
+		Secret: string(secret.Data[newtSecretKey]),
 	}
 
 	// Ensure newt deployment exists
@@ -146,7 +143,7 @@ func (r *NewtReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 	}
 
 	metrics.ReconcileTotal.WithLabelValues("newt", "success").Inc()
-	r.Recorder.Eventf(&gateway, corev1.EventTypeNormal, "NewtDeploymentEnsured", "Newt VPN deployment %s-newt ensured", gateway.Name)
+	r.Recorder.Eventf(&gateway, corev1.EventTypeNormal, "NewtDeploymentEnsured", "Newt VPN deployment %s ensured", newtWorkloadName(&gateway))
 	return ctrl.Result{}, nil
 }
 
@@ -191,8 +188,8 @@ func (r *NewtReconciler) ensureNewtDeployment(ctx context.Context, gateway *gate
 //   - Resource requests/limits for production stability
 //   - UDP ports for WireGuard (51820) and health checks (51821)
 func (r *NewtReconciler) buildNewtDeployment(gateway *gatewayv1.Gateway, site *pangolin.Site) *appsv1.Deployment {
-	deploymentName := fmt.Sprintf("%s-newt", gateway.Name)
-	secretName := fmt.Sprintf("%s-newt-cred", gateway.Name)
+	deploymentName := newtWorkloadName(gateway)
+	secretName := newtCredentialsSecretName(gateway)
 	replicas := int32(1)
 	revisionHistoryLimit := int32(3)
 
@@ -243,35 +240,35 @@ func (r *NewtReconciler) buildNewtDeployment(gateway *gatewayv1.Gateway, site *p
 							},
 							Env: []corev1.EnvVar{
 								{
-									Name: "PANGOLIN_ENDPOINT",
+									Name: newtEndpointKey,
 									ValueFrom: &corev1.EnvVarSource{
 										SecretKeyRef: &corev1.SecretKeySelector{
 											LocalObjectReference: corev1.LocalObjectReference{
 												Name: secretName,
 											},
-											Key: "PANGOLIN_ENDPOINT",
+											Key: newtEndpointKey,
 										},
 									},
 								},
 								{
-									Name: "NEWT_ID",
+									Name: newtIDKey,
 									ValueFrom: &corev1.EnvVarSource{
 										SecretKeyRef: &corev1.SecretKeySelector{
 											LocalObjectReference: corev1.LocalObjectReference{
 												Name: secretName,
 											},
-											Key: "NEWT_ID",
+											Key: newtIDKey,
 										},
 									},
 								},
 								{
-									Name: "NEWT_SECRET",
+									Name: newtSecretKey,
 									ValueFrom: &corev1.EnvVarSource{
 										SecretKeyRef: &corev1.SecretKeySelector{
 											LocalObjectReference: corev1.LocalObjectReference{
 												Name: secretName,
 											},
-											Key: "NEWT_SECRET",
+											Key: newtSecretKey,
 										},
 									},
 								},
@@ -337,7 +334,7 @@ func (r *NewtReconciler) buildNewtDeployment(gateway *gatewayv1.Gateway, site *p
 
 // buildNewtService creates a LoadBalancer Service for the newt instance
 func (r *NewtReconciler) buildNewtService(gateway *gatewayv1.Gateway, site *pangolin.Site) *corev1.Service {
-	serviceName := fmt.Sprintf("%s-newt", gateway.Name)
+	serviceName := newtWorkloadName(gateway)
 
 	return &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{

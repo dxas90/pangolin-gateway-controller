@@ -12,7 +12,6 @@ import (
 	"github.com/dxas90/pangolin-gateway-controller/pkg/metrics"
 	"github.com/dxas90/pangolin-gateway-controller/pkg/pangolin"
 	"github.com/go-logr/logr"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,7 +31,8 @@ const (
 	// FinalizerName is the finalizer added to Gateways to ensure cleanup
 	FinalizerName = "gateway.pangolin.net/finalizer"
 
-	// ResourceIDLabel stores the Pangolin resource ID (unused in Integration API)
+	// ResourceIDLabel binds a GRPCRoute or TCPRoute to its Pangolin resource.
+	// HTTPRoutes do not use it: their resources are found by hostname.
 	ResourceIDLabel = "gateway.pangolin.net/resource-id"
 
 	// SiteIDLabel stores the Pangolin site ID for the Gateway
@@ -153,25 +153,18 @@ func (r *GatewayReconciler) handleDelete(ctx context.Context, gateway *gatewayv1
 
 	log.Info("Deleting Gateway from Pangolin")
 
-	// Get the site ID from labels
-	siteIDStr := gateway.Labels[SiteIDLabel]
+	siteIDStr := gatewaySiteID(gateway)
 	if siteIDStr != "" {
 		siteID, err := strconv.Atoi(siteIDStr)
 		if err != nil {
 			log.Error(err, "Failed to parse site ID", "siteID", siteIDStr)
 		} else {
-			// Delete the site from Pangolin
-			if err := r.PangolinClient.DeleteSite(ctx, siteID); err != nil {
-				// If already deleted (404), proceed with finalizer removal
-				if apiErr, ok := pangolin.AsAPIError(err); ok && apiErr.StatusCode == 404 {
-					log.Info("Site already deleted in Pangolin (404), continuing with finalizer removal", "siteID", siteID)
-				} else {
-					log.Error(err, "Failed to delete site from Pangolin, will retry", "siteID", siteID)
-					return ctrl.Result{RequeueAfter: 30 * time.Second}, err
-				}
-			} else {
-				log.Info("Deleted site from Pangolin", "siteID", siteID)
+			// A site that is already gone needs no cleanup.
+			if err := pangolin.DeleteSiteIfExists(ctx, r.PangolinClient, siteID); err != nil {
+				log.Error(err, "Failed to delete site from Pangolin, will retry", "siteID", siteID)
+				return ctrl.Result{RequeueAfter: 30 * time.Second}, err
 			}
+			log.Info("Deleted site from Pangolin", "siteID", siteID)
 		}
 	}
 
@@ -197,7 +190,7 @@ func (r *GatewayReconciler) handleDelete(ctx context.Context, gateway *gatewayv1
 // Secret to deploy a VPN pod that establishes a WireGuard tunnel to Pangolin.
 func (r *GatewayReconciler) reconcileGateway(ctx context.Context, gateway *gatewayv1.Gateway, log logr.Logger) (ctrl.Result, error) {
 	// Get or create the Pangolin site
-	siteID := gateway.Labels[SiteIDLabel]
+	siteID := gatewaySiteID(gateway)
 
 	if siteID == "" {
 		// Create new site with newt configuration
@@ -229,19 +222,13 @@ func (r *GatewayReconciler) reconcileGateway(ctx context.Context, gateway *gatew
 			log.Info("Site already existed in Pangolin; preserving existing newt credentials secret")
 		}
 
-		// Update Gateway labels with site ID
-		labelPatch := gateway.DeepCopy()
-		if gateway.Labels == nil {
-			gateway.Labels = make(map[string]string)
-		}
-		gateway.Labels[SiteIDLabel] = fmt.Sprintf("%d", site.ID)
-		if err := r.Patch(ctx, gateway, client.MergeFrom(labelPatch)); err != nil {
+		if err := bindGatewaySite(ctx, r.Client, gateway, site.ID); err != nil {
 			log.Error(err, "Failed to update Gateway labels")
 			return ctrl.Result{}, err
 		}
 
-		siteID = fmt.Sprintf("%d", site.ID)
-		r.Recorder.Eventf(gateway, corev1.EventTypeNormal, "SiteCreated", "Pangolin site %s (ID %s) created", fmt.Sprintf("pgc-%s", gateway.Name), siteID)
+		siteID = gatewaySiteID(gateway)
+		r.Recorder.Eventf(gateway, corev1.EventTypeNormal, "SiteCreated", "Pangolin site %s (ID %s) created", siteNameFor(gateway), siteID)
 		log.Info("Gateway configured with Pangolin site", "siteID", siteID)
 	} else {
 		// Verify site still exists in Pangolin, recreate if deleted
@@ -262,84 +249,36 @@ func (r *GatewayReconciler) reconcileGateway(ctx context.Context, gateway *gatew
 	return ctrl.Result{RequeueAfter: 2 * time.Minute}, nil
 }
 
-// ensureSite ensures a Pangolin newt-type site exists for the Gateway.
-// It first checks if a site with the name "pgc-{gateway-name}" already exists.
-// If not, it uses the PickSiteDefaults API to get auto-allocated configuration
-// (subnet, exit node, credentials) and creates a new site.
-//
-// Returns:
-//   - *pangolin.Site: The site object with ID and credentials
-//   - error: Any error encountered
+// ensureSite ensures a Pangolin newt-type site named after the Gateway exists.
+// The returned site carries newt credentials only if this call created it: an
+// existing site's credentials cannot be read back and are already in the
+// Gateway's credentials Secret.
 func (r *GatewayReconciler) ensureSite(ctx context.Context, gateway *gatewayv1.Gateway, log logr.Logger) (*pangolin.Site, error) {
-	// Create or find site based on gateway name
-	sites, err := r.PangolinClient.ListSites(ctx)
+	site, created, err := pangolin.EnsureSite(ctx, r.PangolinClient, siteNameFor(gateway))
 	if err != nil {
-		return nil, fmt.Errorf("failed to list sites: %w", err)
+		return nil, err
 	}
-	// Update PangolinSites gauge with current count
-	metrics.PangolinSites.WithLabelValues("all").Set(float64(len(sites)))
-
-	// Look for existing site for this gateway
-	siteName := fmt.Sprintf("pgc-%s", gateway.Name)
-	for _, site := range sites {
-		if site.Name == siteName {
-			// Site exists, credentials should be in Secret already
-			return &pangolin.Site{
-				ID:   site.ID,
-				Name: site.Name,
-			}, nil
-		}
+	if created {
+		log.V(1).Info("Created new Pangolin site", "siteID", site.ID, "siteName", site.Name)
 	}
-
-	// Create new site with newt configuration
-	// Get default values from Pangolin API
-	defaults, err := r.PangolinClient.PickSiteDefaults(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get site defaults: %w", err)
-	}
-
-	site := &pangolin.Site{
-		Name:       siteName,
-		Type:       "newt",
-		Subnet:     defaults.Subnet,
-		Address:    defaults.ClientAddress,
-		ExitNodeID: defaults.ExitNodeID,
-		Secret:     defaults.NewtSecret,
-		NewtID:     defaults.NewtID,
-	}
-
-	createdSite, err := r.PangolinClient.CreateSite(ctx, site)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create site: %w", err)
-	}
-
-	// Preserve credentials from PickSiteDefaults (API doesn't return them)
-	createdSite.NewtID = site.NewtID
-	createdSite.Secret = site.Secret
-
-	log.V(1).Info("Created new Pangolin site", "siteID", createdSite.ID, "siteName", siteName)
-	return createdSite, nil
+	return site, nil
 }
 
 // verifyOrRecreateSite checks if the site exists in Pangolin, verifies its
 // name matches the expected pattern, and recreates if deleted.
 func (r *GatewayReconciler) verifyOrRecreateSite(ctx context.Context, gateway *gatewayv1.Gateway, siteIDStr string, log logr.Logger) error {
-	site, err := r.PangolinClient.GetSite(ctx, siteIDStr)
+	site, found, err := pangolin.FindSite(ctx, r.PangolinClient, siteIDStr)
 	if err != nil {
-		// Check if not found
-		if pangolin.IsAPIError(err) {
-			if apiErr, ok := pangolin.AsAPIError(err); ok && apiErr.StatusCode == 404 {
-				// Site not found, recreate
-				log.Info("Site not found in Pangolin, will recreate", "siteID", siteIDStr)
-				r.Recorder.Eventf(gateway, corev1.EventTypeWarning, "DriftDetected", "Pangolin site %s not found, recreating", siteIDStr)
-				return r.recreateSite(ctx, gateway, siteIDStr, log)
-			}
-		}
-		return fmt.Errorf("failed to get site %s: %w", siteIDStr, err)
+		return err
+	}
+	if !found {
+		log.Info("Site not found in Pangolin, will recreate", "siteID", siteIDStr)
+		r.Recorder.Eventf(gateway, corev1.EventTypeWarning, "DriftDetected", "Pangolin site %s not found, recreating", siteIDStr)
+		return r.recreateSite(ctx, gateway, siteIDStr, log)
 	}
 
 	// Verify site name matches expected pattern
-	expectedName := fmt.Sprintf("pgc-%s", gateway.Name)
+	expectedName := siteNameFor(gateway)
 	if site.Name != "" && site.Name != expectedName {
 		log.Info("Site name drift detected", "expected", expectedName, "actual", site.Name, "siteID", siteIDStr)
 		r.Recorder.Eventf(gateway, corev1.EventTypeWarning, "DriftDetected", "Pangolin site name drifted from %s to %s (cannot auto-correct, site rename not supported)", expectedName, site.Name)
@@ -355,40 +294,24 @@ func (r *GatewayReconciler) recreateSite(ctx context.Context, gateway *gatewayv1
 		return fmt.Errorf("failed to recreate site: %w", err)
 	}
 
-	// Update Gateway labels with new site ID
-	originalLabels := gateway.DeepCopy()
-	if gateway.Labels == nil {
-		gateway.Labels = make(map[string]string)
+	// Only a newly created site comes with credentials. If a site of this
+	// name already existed, the Secret holds the credentials that go with it
+	// and must not be overwritten with empty ones.
+	rotated := newSite.NewtID != ""
+	if rotated {
+		if err := r.createNewtCredentialsSecret(ctx, gateway, newSite); err != nil {
+			return fmt.Errorf("failed to update credentials secret: %w", err)
+		}
+	} else {
+		log.Info("Site already existed in Pangolin; preserving existing newt credentials secret")
 	}
-	gateway.Labels[SiteIDLabel] = fmt.Sprintf("%d", newSite.ID)
 
-	// Update Secret with new credentials
-	if err := r.createNewtCredentialsSecret(ctx, gateway, newSite); err != nil {
-		return fmt.Errorf("failed to update credentials secret: %w", err)
-	}
-
-	if err := r.Patch(ctx, gateway, client.MergeFrom(originalLabels)); err != nil {
+	if err := bindGatewaySite(ctx, r.Client, gateway, newSite.ID); err != nil {
 		return fmt.Errorf("failed to update Gateway with new site ID: %w", err)
 	}
 
-	// Trigger a rolling restart of the newt Deployment so it picks up the new
-	// credentials. Kubernetes does NOT auto-restart pods when SecretKeyRef env
-	// vars change, so we must bump the pod template annotation explicitly.
-	deploymentName := fmt.Sprintf("%s-newt", gateway.Name)
-	deployment := &appsv1.Deployment{}
-	if getErr := r.Get(ctx, client.ObjectKey{Namespace: gateway.Namespace, Name: deploymentName}, deployment); getErr == nil {
-		patch := client.MergeFrom(deployment.DeepCopy())
-		if deployment.Spec.Template.Annotations == nil {
-			deployment.Spec.Template.Annotations = make(map[string]string)
-		}
-		deployment.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = time.Now().UTC().Format(time.RFC3339)
-		if patchErr := r.Patch(ctx, deployment, patch); patchErr != nil {
-			log.Error(patchErr, "Failed to restart newt deployment after site recreation", "deployment", deploymentName)
-		} else {
-			log.Info("Triggered newt deployment restart after site recreation", "deployment", deploymentName)
-		}
-	} else if !errors.IsNotFound(getErr) {
-		log.Error(getErr, "Failed to get newt deployment for restart", "deployment", deploymentName)
+	if rotated {
+		restartNewt(ctx, r.Client, gateway, log)
 	}
 
 	log.Info("Recreated site after deletion", "oldSiteID", oldSiteIDStr, "newSiteID", newSite.ID)
@@ -400,7 +323,7 @@ func (r *GatewayReconciler) recreateSite(ctx context.Context, gateway *gatewayv1
 // the Gateway and will be automatically deleted when the Gateway is deleted.
 // The newt controller watches for this Secret to deploy the VPN pod.
 func (r *GatewayReconciler) createNewtCredentialsSecret(ctx context.Context, gateway *gatewayv1.Gateway, site *pangolin.Site) error {
-	secretName := fmt.Sprintf("%s-newt-cred", gateway.Name)
+	secretName := newtCredentialsSecretName(gateway)
 
 	secret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
@@ -413,9 +336,9 @@ func (r *GatewayReconciler) createNewtCredentialsSecret(ctx context.Context, gat
 			},
 		},
 		StringData: map[string]string{
-			"PANGOLIN_ENDPOINT": r.NewtEndpoint,
-			"NEWT_ID":           site.NewtID,
-			"NEWT_SECRET":       site.Secret,
+			newtEndpointKey: r.NewtEndpoint,
+			newtIDKey:       site.NewtID,
+			newtSecretKey:   site.Secret,
 		},
 	}
 

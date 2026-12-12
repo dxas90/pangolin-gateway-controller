@@ -4,30 +4,24 @@ This document summarizes all architectural and code improvements implemented for
 
 ## Completed Improvements
 
-### 1. Target Metadata Tracking ✅
+### 1. Target Ownership ✅
 
-**Problem**: HTTPRoute controller couldn't properly identify which targets belonged to which HTTPRoute when multiple routes shared the same Pangolin resource.
+**Problem**: The HTTPRoute controller has to know which targets belong to which HTTPRoute when several routes share one Pangolin resource (same hostname).
 
-**Solution**: Added ownership labels to targets when creating them:
+**Solution**: Ownership is by path. An HTTPRoute owns the targets on its own rule paths; the same rule is applied on reconcile and on delete (`pkg/controller/target_set.go`).
 
-```go
-"labels": map[string]string{
-    "gateway.pangolin.net/httproute-name":      route.Name,
-    "gateway.pangolin.net/httproute-namespace": route.Namespace,
-    "gateway.pangolin.net/httproute-uid":       string(route.UID),
-}
-```
+An earlier version of this entry described ownership labels on targets. Pangolin targets have no labels, so that check never matched and deleting an HTTPRoute removed every target on a shared hostname. It was replaced by path ownership.
 
 **Benefits**:
 
-- Proper target ownership tracking
-- Prevents deletion loops when routes share resources
-- Enables precise cleanup on HTTPRoute deletion
-- Backwards compatible with legacy targets (deletes all for safety)
+- Routes sharing a hostname reconcile and delete independently
+- One ownership rule for reconcile and delete
+- Targets the controller did not create (no path) are never deleted
 
-**Files Modified**:
+**Files**:
 
-- `pkg/controller/httproute_controller.go`
+- `pkg/controller/target_set.go`
+- `pkg/controller/httproute_targets.go`
 
 ---
 
@@ -232,6 +226,46 @@ pkg/controller/
 - `pkg/controller/httproute_status.go`
 
 ---
+
+### 11a. Shared Route Modules ✅
+
+**Problem**: After the split, HTTPRoute, GRPCRoute and TCPRoute each still carried their own copy of the reconcile shell, parent Gateway lookup, status writing, site-gone handling, target diffing and Pangolin idempotency checks. Fixes landed in one copy and not the others (only TCPRoute filtered by GatewayClass; GRPCRoute never deleted orphaned targets).
+
+**Solution**: The shared behaviour moved into modules the route kinds call:
+
+```
+pkg/controller/
+  ├── route_lifecycle.go   # Reconcile shell, parents, status, per-route resource binding
+  ├── target_set.go        # Target sync, drift, orphans, ownership
+  ├── backend.go           # backendRef → Service → ClusterIP
+  └── gateway_site.go      # Gateway ↔ site binding
+pkg/pangolin/
+  ├── resources.go         # Typed lookup, create-or-adopt, delete-if-exists
+  └── sites.go             # EnsureSite (credential preservation), FindSite, DeleteSiteIfExists
+pkg/testutil/
+  └── fake_pangolin.go     # In-memory Pangolin for state-based tests
+```
+
+See `CHANGELOG.md` for the behaviour changes that came with it.
+
+---
+
+### 11b. HTTPRoute Does Not Remember What It Programmed ⏳
+
+**Status**: Open (known gap, predates the shared modules)
+
+An HTTPRoute owns the targets on its *current* rule paths, on the resources of
+its *current* hostnames. Nothing records what it programmed before, so:
+
+- changing a rule path (`/old` → `/new`) leaves the `/old` target in Pangolin,
+  still receiving traffic;
+- removing a hostname from the route leaves that hostname's resource and
+  targets in Pangolin.
+
+Deleting the route does not clean these up either. Fixing it needs the route to
+persist its programmed hostnames and paths (for example in an annotation),
+because Pangolin targets carry no labels. Both cases are pinned as skipped tests
+in `pkg/controller/route_corner_cases_test.go`.
 
 ### 12. Comprehensive Godoc 🔄
 

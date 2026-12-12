@@ -25,56 +25,6 @@ import (
 // isSiteGoneError
 // ---------------------------------------------------------------------------
 
-func TestIsSiteGoneError_NilError(t *testing.T) {
-	assert.False(t, isSiteGoneError(nil))
-}
-
-func TestIsSiteGoneError_GenericError(t *testing.T) {
-	assert.False(t, isSiteGoneError(errors.New("some error")))
-}
-
-func TestIsSiteGoneError_404WithSiteMessage(t *testing.T) {
-	err := &pangolin.APIError{
-		StatusCode: 404,
-		Method:     "GET",
-		Endpoint:   "/site/42",
-		Message:    "Site with ID 42 not found",
-	}
-	assert.True(t, isSiteGoneError(err))
-}
-
-func TestIsSiteGoneError_404WithoutSiteMessage(t *testing.T) {
-	err := &pangolin.APIError{
-		StatusCode: 404,
-		Method:     "DELETE",
-		Endpoint:   "/public-resource/res-1",
-		Message:    "Resource not found",
-	}
-	assert.False(t, isSiteGoneError(err), "404 without 'Site' in message must not be treated as site-gone")
-}
-
-func TestIsSiteGoneError_500WithSiteMessage(t *testing.T) {
-	err := &pangolin.APIError{
-		StatusCode: 500,
-		Method:     "GET",
-		Endpoint:   "/site/42",
-		Message:    "Site with ID 42 not found",
-	}
-	assert.False(t, isSiteGoneError(err), "non-404 status must not be treated as site-gone")
-}
-
-func TestIsSiteGoneError_WrappedPangolinError(t *testing.T) {
-	inner := &pangolin.APIError{
-		StatusCode: 404,
-		Method:     "GET",
-		Endpoint:   "/site/99",
-		Message:    "Site with ID 99 not found",
-	}
-	wrapped := errors.New("reconcile failed: " + inner.Error())
-	// wrapped with fmt.Errorf %w would unwrap — plain errors.New does not
-	assert.False(t, isSiteGoneError(wrapped))
-}
-
 // ---------------------------------------------------------------------------
 // createPangolinResourceForHostname — conflict adoption path
 // ---------------------------------------------------------------------------
