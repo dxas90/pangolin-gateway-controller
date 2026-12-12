@@ -333,6 +333,16 @@ func (f *FakePangolin) CreateTargetRaw(ctx context.Context, resourceID string, t
 	if err := f.enter("CreateTargetRaw"); err != nil {
 		return nil, err
 	}
+	// Pangolin validates the body: priority must be an integer in 1..1000.
+	if raw, ok := roundTrip(targetData)["priority"]; ok && raw != nil {
+		if p, isNum := raw.(float64); !isNum || p < 1 || p > 1000 || p != float64(int(p)) {
+			return nil, &pangolin.APIError{
+				StatusCode: 400,
+				Endpoint:   "/public-resource/" + resourceID + "/target",
+				Message:    "priority must be an integer between 1 and 1000",
+			}
+		}
+	}
 	f.addTarget(resourceID, targetData)
 	list := f.targets[resourceID]
 	return roundTrip(list[len(list)-1]), nil

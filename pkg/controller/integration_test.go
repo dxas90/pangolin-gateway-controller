@@ -64,7 +64,7 @@ func (s *IntegrationTestSuite) SetupTest() {
 	// Create controller config
 	cfg := &config.ControllerConfig{
 		GatewayClassName: testutil.TestGatewayClass,
-		NewtImage:        "docker.io/fosrl/newt:1.10.0",
+		NewtImage:        "docker.io/fosrl/newt:1.22.2",
 		NewtEndpoint:     "https://api.pangolin.net",
 	}
 
