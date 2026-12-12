@@ -35,6 +35,25 @@ func httpRulePath(rule gatewayv1.HTTPRouteRule) (path, matchType string) {
 	return path, matchType
 }
 
+// Pangolin accepts target priorities in this range only; anything outside it
+// is rejected with a 400.
+const (
+	minTargetPriority = 1
+	maxTargetPriority = 1000
+)
+
+// httpTargetPriority is the Pangolin priority of an HTTPRoute backend: its
+// weight when one is set, otherwise its position (rule, then backend). The
+// result is kept inside the range Pangolin accepts, so a route with ten or
+// more rules, or a weight above 1000, is still programmed.
+func httpTargetPriority(ruleIdx, backendIdx int, weight *int32) int {
+	priority := (ruleIdx+1)*100 + (backendIdx+1)*10
+	if weight != nil {
+		priority = int(*weight)
+	}
+	return min(max(priority, minTargetPriority), maxTargetPriority)
+}
+
 // httpRouteOwnership is the set of targets an HTTPRoute owns on a shared
 // (per-hostname) Pangolin resource: those on the route's rule paths.
 func httpRouteOwnership(route *gatewayv1.HTTPRoute) targetOwnership {
@@ -80,11 +99,12 @@ func (r *HTTPRouteReconciler) reconcileTargets(ctx context.Context, route *gatew
 				continue
 			}
 
-			// Priority: weight overrides rule+backend order
-			priority := (ruleIdx+1)*100 + (backendIdx+1)*10
-			if backendRef.Weight != nil {
-				priority = int(*backendRef.Weight)
+			// A zero-weight backend must receive no traffic, so it gets no target.
+			if backendRef.Weight != nil && *backendRef.Weight == 0 {
+				log.V(1).Info("Skipping zero-weight backend", "service", serviceName, "ruleIndex", ruleIdx, "backendIndex", backendIdx)
+				continue
 			}
+			priority := httpTargetPriority(ruleIdx, backendIdx, backendRef.Weight)
 
 			desired = append(desired, desiredTarget{
 				IP:   clusterIP,

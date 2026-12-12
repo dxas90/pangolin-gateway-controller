@@ -25,7 +25,7 @@ go test ./pkg/controller -run TestGatewayControllerSuite/TestReconcile_NewGatewa
 
 ### Test Organization
 
-```
+```text
 pkg/
 ├── controller/
 │   ├── gateway_controller.go
@@ -45,12 +45,14 @@ pkg/
 ### Test Types
 
 #### 1. Unit Tests
+
 - Test individual functions in isolation
 - Use mocks for external dependencies
 - Fast execution (<1s)
 - Example: `pkg/pangolin/client_test.go`
 
 #### 2. Integration Tests (Envtest)
+
 - Test full reconciliation loops
 - Real Kubernetes API server
 - Mocked Pangolin API
@@ -58,6 +60,7 @@ pkg/
 - Example: `pkg/controller/gateway_controller_test.go`
 
 #### 3. State-Based Tests (in-memory Pangolin)
+
 - Run `Reconcile` against `testutil.FakePangolin` and a fake cluster
 - Assert on the state Pangolin and the cluster end up in, not on which calls were made
 - Fast execution (<1s), no envtest binaries needed
@@ -93,7 +96,7 @@ func TestTCPRouteLifecycle_ResourceDeletedInPangolinIsRecreated(t *testing.T) {
 `FakePangolin` implements the whole client interface in memory:
 
 | Need | Use |
-|---|---|
+| --- | --- |
 | Pre-existing Pangolin state | `SeedResource`, `SeedTarget`, `SeedDomains` |
 | Inspect what Pangolin holds | `Resources()`, `Targets(resourceID)`, `HasResource(id)`, `ListSites` |
 | Simulate an API failure | `FailOn("DeleteTarget", err)`; clear with `FailOn("DeleteTarget", nil)` |
@@ -204,6 +207,7 @@ s.Eventually(func() bool {
 ```
 
 **Why?**
+
 - Envtest has caching - resources may not be immediately visible
 - Status updates happen asynchronously
 - Eventually retries until condition is true or timeout
@@ -211,6 +215,7 @@ s.Eventually(func() bool {
 ### Mock Setup Patterns
 
 #### Happy Path
+
 ```go
 s.mockPangolin.On("CreateSite", s.Context(), mock.Anything).
     Return(&pangolin.Site{ID: 123}, nil).
@@ -218,6 +223,7 @@ s.mockPangolin.On("CreateSite", s.Context(), mock.Anything).
 ```
 
 #### Error Cases
+
 ```go
 s.mockPangolin.On("CreateSite", s.Context(), mock.Anything).
     Return(nil, errors.New("API error")).
@@ -225,6 +231,7 @@ s.mockPangolin.On("CreateSite", s.Context(), mock.Anything).
 ```
 
 #### Conditional Mocks
+
 ```go
 // May be called but not required
 s.mockPangolin.On("DeleteSite", s.Context(), 123).
@@ -299,6 +306,7 @@ For each controller, test:
 **Symptom:** Tests hang or timeout after 30s
 
 **Solutions:**
+
 ```bash
 # Increase test timeout
 go test ./... -timeout=5m
@@ -315,6 +323,7 @@ setup-envtest list
 **Symptom:** Resources created but not found in tests
 
 **Solution:**
+
 ```go
 // Wait for cache to sync after creating resources
 s.Eventually(func() bool {
@@ -328,6 +337,7 @@ s.Eventually(func() bool {
 **Symptom:** `TearDownTest` fails with "Expected call not made"
 
 **Solutions:**
+
 ```go
 // Option 1: Use Maybe() for conditional calls
 s.mockPangolin.On("DeleteSite", ...).Return(nil).Maybe()
@@ -341,6 +351,7 @@ s.mockPangolin.On("DeleteSite", ...).Return(nil).Maybe()
 ### Flaky Tests
 
 **Common Causes:**
+
 1. Missing `Eventually()` - using direct assertions on async state
 2. Race conditions - multiple goroutines modifying state
 3. Stale cache - not waiting for cache sync

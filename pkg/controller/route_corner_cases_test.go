@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"strconv"
 	"testing"
 
 	"github.com/dxas90/pangolin-gateway-controller/pkg/pangolin"
@@ -448,4 +449,65 @@ func TestRouteCorners_HTTPHostnameRemovedReleasesItsResource(t *testing.T) {
 
 	_, ok := w.resourceNamed("old.example.com")
 	assert.False(t, ok)
+}
+
+func TestHTTPTargetPriority(t *testing.T) {
+	w := func(v int32) *int32 { return &v }
+	cases := []struct {
+		name          string
+		rule, backend int
+		weight        *int32
+		want          int
+	}{
+		{"first rule, first backend", 0, 0, nil, 110},
+		{"ninth rule, tenth backend is the last unclamped position", 8, 9, nil, 1000},
+		{"tenth rule is capped", 9, 0, nil, 1000},
+		{"sixteenth rule, sixteenth backend is capped", 15, 15, nil, 1000},
+		{"weight replaces position", 3, 2, w(50), 50},
+		{"weight above the range is capped", 0, 0, w(1000000), 1000},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, httpTargetPriority(tc.rule, tc.backend, tc.weight))
+		})
+	}
+}
+
+func TestRouteCorners_HTTPRouteWithManyRulesAndOddWeightsIsProgrammed(t *testing.T) {
+	// Pangolin rejects priorities outside 1..1000, so the tenth rule and
+	// out-of-range weights used to fail the whole route.
+	route := httpRoute("site", "app.example.com", "/r0", "web", parent("gw"))
+	pathType := gatewayv1.PathMatchPathPrefix
+	for i := 1; i < 12; i++ {
+		path := "/r" + strconv.Itoa(i)
+		route.Spec.Rules = append(route.Spec.Rules, gatewayv1.HTTPRouteRule{
+			Matches:     []gatewayv1.HTTPRouteMatch{{Path: &gatewayv1.HTTPPathMatch{Type: &pathType, Value: &path}}},
+			BackendRefs: []gatewayv1.HTTPBackendRef{{BackendRef: backend("web", 80)}},
+		})
+	}
+	route.Spec.Rules[0].BackendRefs = []gatewayv1.HTTPBackendRef{
+		{BackendRef: weighted(backend("web", 80), 5000)},
+		{BackendRef: weighted(backend("off", 80), 0)},
+	}
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		service("off", "10.0.0.2", 80),
+		route,
+	)
+
+	for i := 0; i < 2; i++ {
+		_, err := w.http.Reconcile(w.ctx, request("site"))
+		require.NoError(t, err)
+	}
+
+	res, _ := w.resourceNamed("app.example.com")
+	targets := w.fp.Targets(res.ID)
+	assert.Len(t, targets, 12, "one target per rule; the zero-weight backend gets none; reconcile is stable")
+	for _, tgt := range targets {
+		assert.NotEqual(t, "10.0.0.2", tgt["ip"])
+		p, _ := strconv.Atoi(numericToString(tgt["priority"]))
+		assert.GreaterOrEqual(t, p, 1)
+		assert.LessOrEqual(t, p, 1000)
+	}
 }

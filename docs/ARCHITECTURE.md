@@ -132,7 +132,7 @@ Gateway's site-ID label so the Gateway reconciler recreates the site.
 ## Module Map
 
 | Module | File | Owns |
-|---|---|---|
+| --- | --- | --- |
 | Route lifecycle | `pkg/controller/route_lifecycle.go` | Reconcile shell, finalizer, parent resolution, parent status, per-route resource binding |
 | Target set | `pkg/controller/target_set.go` | Target matching, drift, orphan cleanup, target ownership |
 | Backend resolution | `pkg/controller/backend.go` | backendRef → Service → ClusterIP |

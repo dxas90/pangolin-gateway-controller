@@ -18,13 +18,13 @@ git clone https://github.com/dxas90/pangolin-gateway-controller
 cd pangolin-gateway-controller
 ```
 
-2. **Install dependencies**
+1. **Install dependencies**
 
 ```bash
 make deps
 ```
 
-3. **Set up environment variables**
+1. **Set up environment variables**
 
 ```bash
 export PANGOLIN_API_KEY=your-api-key
@@ -34,7 +34,7 @@ export ENABLE_LEADER_ELECTION=false
 export LOG_LEVEL=debug
 ```
 
-4. **Run the controller locally**
+1. **Run the controller locally**
 
 ```bash
 make run
@@ -157,26 +157,26 @@ Coverage targets: `pkg/pangolin` ≥96%, `pkg/controller` ≥74%.
 kubectl apply -f examples/backend-services.yaml
 ```
 
-2. **Create a Gateway**
+1. **Create a Gateway**
 
 ```bash
 kubectl apply -f examples/gateway.yaml
 ```
 
-3. **Check Gateway status**
+1. **Check Gateway status**
 
 ```bash
 kubectl get gateway example-gateway -o yaml
 kubectl describe gateway example-gateway
 ```
 
-4. **Create an HTTPRoute**
+1. **Create an HTTPRoute**
 
 ```bash
 kubectl apply -f examples/httproute.yaml
 ```
 
-5. **Check HTTPRoute status**
+1. **Check HTTPRoute status**
 
 ```bash
 kubectl get httproute example-httproute -o yaml

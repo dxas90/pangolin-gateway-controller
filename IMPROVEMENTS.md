@@ -211,7 +211,7 @@ func (v *GatewayValidator) ValidateCreate(ctx context.Context, obj runtime.Objec
 
 **Solution**: The 772-line file was split into 4 focused files:
 
-```
+```text
 pkg/controller/
   ├── httproute_controller.go   # Struct + Reconcile + handleDelete + reconcileHTTPRoute
   ├── httproute_helpers.go      # Helper functions + resource creation
@@ -233,7 +233,7 @@ pkg/controller/
 
 **Solution**: The shared behaviour moved into modules the route kinds call:
 
-```
+```text
 pkg/controller/
   ├── route_lifecycle.go   # Reconcile shell, parents, status, per-route resource binding
   ├── target_set.go        # Target sync, drift, orphans, ownership
@@ -321,7 +321,7 @@ in `pkg/controller/route_corner_cases_test.go`.
 ## Impact Summary
 
 | Improvement | Impact | Effort | Priority |
-|-------------|--------|--------|----------|
+| ------------- | -------- | -------- | ---------- |
 | Target Metadata | High | Medium | ✅ Done |
 | Typed Errors | High | Low | ✅ Done |
 | Metrics | High | Medium | ✅ Done |

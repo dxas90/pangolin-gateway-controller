@@ -202,7 +202,7 @@ The controller can be configured via environment variables:
 | `PANGOLIN_ORG_ID` | Pangolin organization ID (required) | - |
 | `PANGOLIN_BASE_URL` | Integration API base URL (required) | `https://api.pangolin.net/v1` |
 | `NEWT_ENDPOINT` | Newt VPN authentication endpoint | auto-derived from `PANGOLIN_BASE_URL` |
-| `NEWT_IMAGE` | Container image for newt VPN pods | `fosrl/newt:1.10.0` |
+| `NEWT_IMAGE` | Container image for newt VPN pods | `fosrl/newt:1.22.2` |
 | `GATEWAY_CLASS_NAME` | GatewayClass name to manage | `pangolin` |
 | `WATCH_NAMESPACE` | Namespace to watch (empty for all) | `""` |
 | `METRICS_BIND_ADDRESS` | Metrics server address | `:8080` |
@@ -448,20 +448,20 @@ The controller exposes Prometheus metrics on `:8080/metrics`:
 kind create cluster
 ```
 
-2. **Install Gateway API CRDs**
+1. **Install Gateway API CRDs**
 
 ```bash
 kubectl apply -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.6.3/standard-install.yaml
 ```
 
-3. **Build and load image**
+1. **Build and load image**
 
 ```bash
 make docker-build IMG=pangolin-gateway-controller:latest
 kind load docker-image pangolin-gateway-controller:latest
 ```
 
-4. **Set up credentials**
+1. **Set up credentials**
 
 ```bash
 kubectl create secret generic pangolin-api-credentials \
@@ -470,7 +470,7 @@ kubectl create secret generic pangolin-api-credentials \
   -n pangolin-system
 ```
 
-5. **Deploy controller**
+1. **Deploy controller**
 
 ```bash
 kubectl apply -f config/rbac.yaml
@@ -478,13 +478,13 @@ kubectl apply -f config/gatewayclass.yaml
 kubectl apply -f config/deployment.yaml
 ```
 
-6. **Deploy test application**
+1. **Deploy test application**
 
 ```bash
 kubectl apply -f examples/full-test.yaml
 ```
 
-7. **Verify deployment**
+1. **Verify deployment**
 
 ```bash
 # Check controller logs

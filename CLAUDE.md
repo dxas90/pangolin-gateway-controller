@@ -160,8 +160,9 @@ changes to shared behaviour belong.
 
 #### Credential Preservation (CRITICAL)
 
-`CreateSite()` does NOT return credentials; they come from `PickSiteDefaults()`
-and cannot be read back later. `pangolin.EnsureSite()` owns this:
+Newt credentials exist only at creation time: the controller takes them from
+`PickSiteDefaults()` and sends them with `CreateSite()`. They cannot be read
+back later (`GET /site/{id}` and the site list never return the secret). `pangolin.EnsureSite()` owns this:
 
 ```go
 site, created, err := pangolin.EnsureSite(ctx, client, siteName)
@@ -191,19 +192,22 @@ ctrl.NewControllerManagedBy(mgr).
 Key Integration API endpoints:
 
 - `GET /org/{orgId}/pick-site-defaults` - Auto-allocate subnet, exit node, credentials
-- `PUT /org/{orgId}/site` - Create site (doesn't return credentials!)
+- `PUT /org/{orgId}/site` - Create site (the secret is only available at creation, never afterwards)
 - `GET /org/{orgId}/sites` - List sites
 - `DELETE /site/{siteId}` - Delete site
-- `PUT /org/{orgId}/resource` - Create resource (returns resourceId)
-- `PUT /resource/{resourceId}/target` - Create target with routing properties
-- `DELETE /resource/{resourceId}` - Delete resource
+- `PUT /org/{orgId}/public-resource` - Create resource (returns resourceId)
+- `POST /public-resource/{resourceId}` - Update resource (used for SSO and headers)
+- `PUT /public-resource/{resourceId}/target` - Create target with routing properties (`priority` must be 1–1000)
+- `DELETE /public-resource/{resourceId}` - Delete resource
 - `DELETE /target/{targetId}` - Delete target
 
 ### API Limitations
 
 - Self-hosted Integration API has limited endpoints vs official API
-- `PATCH /resource/{resourceId}` NOT supported (only in UI API)
-- SSO disable requires PATCH endpoint, so manual UI intervention needed
+- The legacy `/resource/...` paths are still served, but `/public-resource/...` is canonical since 1.24
+- Resources are updated with `POST /public-resource/{resourceId}` (there is no PATCH); `DisableSSO()` uses it
+- A resource's `proxyPort` cannot be changed after creation
+- Targets cannot be named or labelled through the target endpoints (names are blueprint-only)
 - Target schema uses IP addresses (ClusterIP), not DNS names
 
 ## Configuration
@@ -218,7 +222,7 @@ PANGOLIN_ORG_ID=xxx
 # Optional (with defaults)
 PANGOLIN_BASE_URL=https://api.pangolin.net/v1
 NEWT_ENDPOINT=https://api.pangolin.net  # Auto-derived from BASE_URL
-NEWT_IMAGE=docker.io/fosrl/newt:1.10.0
+NEWT_IMAGE=docker.io/fosrl/newt:1.22.2
 GATEWAY_CLASS_NAME=pangolin
 WATCH_NAMESPACE=""  # Empty = all namespaces
 ENABLE_LEADER_ELECTION=true
@@ -284,7 +288,8 @@ curl -H "Authorization: Bearer $PANGOLIN_API_KEY" \
 
 ## Pangolin API Version Compatibility
 
-- **Targeting**: Pangolin 1.25.3 (verified against tag `1.25.3` in `references/pangolin/`)
+- **Targeting**: Pangolin 1.28.3 (verified against tag `1.28.3` in `references/pangolin/`); newt 1.22.2
+- **1.25.3 → 1.28.3**: no change needed in the client. New optional fields only (`matchBaseDomain` on resources, site `status`/`labels`); target `path` now rejects backticks and control characters
 - **Breaking change in 1.16.0**: `GET /org/{orgId}/sites` and `GET /org/{orgId}/resources` changed pagination:
   - Old (≤1.15.x): `?limit=1000&offset=0` — **default 1000 items**
   - New (1.16.0+): `?pageSize=20&page=1` — **default dropped to 20 items**
@@ -314,7 +319,7 @@ curl -H "Authorization: Bearer $PANGOLIN_API_KEY" \
 ## Common Pitfalls
 
 1. **Missing GatewayClass filter**: Gateway/Newt reconcilers check `gateway.Spec.GatewayClassName == r.ControllerClass`; route reconcilers get it from `resolveRouteParent()` — don't fetch parent Gateways by hand
-2. **Credential loss**: CreateSite doesn't return credentials - use `pangolin.EnsureSite()` and only write the Secret when it reports `created`
+2. **Credential loss**: site credentials cannot be read back after creation - use `pangolin.EnsureSite()` and only write the Secret when it reports `created`
 3. **Wrong endpoint for newt**: Newt connects to `pangolin.example.com`, not `api.example.com/v1`
 4. **Finalizer deadlock**: Remove finalizer AFTER cleaning up Pangolin resources
 5. **Service ClusterIP**: Use ClusterIP addresses in targets, not DNS names

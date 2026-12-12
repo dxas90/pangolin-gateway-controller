@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - GRPCRoute: a route that lost its `resource-id` label adopts its existing Pangolin resource instead of creating a duplicate
 - Resource IDs of 1,000,000 and above are no longer rendered in exponent form
 - A route listing the same backend endpoint twice creates one target, not two
+- HTTPRoute: target priority is kept inside the 1–1000 range Pangolin accepts. A route with ten or more rules, or a backend weight above 1000, was rejected by Pangolin and failed to reconcile
+- HTTPRoute: a backend with `weight: 0` gets no target (it was sent with priority 0 and rejected)
 
 ### Changed
 
@@ -26,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On HTTPRoute delete, targets without a path are left in place along with their resource: the controller never creates such targets
 - GRPCRoute and TCPRoute create conflicts (409) now adopt the existing resource (previously HTTPRoute only)
 - `TargetCreated` events for HTTPRoute no longer include the rule index
+- Default newt image is `fosrl/newt:1.22.2` (was 1.10.0 in the controller default and 1.19.1 in the Helm chart)
+- Verified against Pangolin 1.28.3; no client changes were needed
 
 ### Removed
 

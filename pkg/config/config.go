@@ -159,7 +159,7 @@ func (c *Config) ApplyDefaults() {
 	}
 
 	if c.Controller.NewtImage == "" {
-		c.Controller.NewtImage = "docker.io/fosrl/newt:1.10.0"
+		c.Controller.NewtImage = "docker.io/fosrl/newt:1.22.2"
 	}
 
 	if c.Controller.MaxConcurrentReconciles <= 0 {

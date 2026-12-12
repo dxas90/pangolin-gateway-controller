@@ -10,7 +10,7 @@ This is a **Kubernetes Gateway API controller** written in Go that bridges Kuber
    - Manages Sites and Resources via Integration API (self-hosted Pangolin)
    - Uses Bearer token authentication, requires `PANGOLIN_API_KEY` and `PANGOLIN_ORG_ID`
    - Key methods: `CreateSite()`, `ListSites()`, `DeleteSite()`, `PickSiteDefaults()`, `ListResources()`, `CreateResource()`
-   - **CRITICAL**: `CreateSite()` does NOT return credentials - must preserve from `PickSiteDefaults()`
+   - **CRITICAL**: site credentials cannot be read back after creation - preserve the ones from `PickSiteDefaults()`
    - Response format: All API responses wrapped in `{"data": {...}}` structure
 
 2. **Gateway Reconciler** (`pkg/controller/gateway_controller.go`):
@@ -27,7 +27,7 @@ This is a **Kubernetes Gateway API controller** written in Go that bridges Kuber
 3. **Newt Reconciler** (`pkg/controller/newt_controller.go`):
    - Watches Gateway resources and automatically deploys newt VPN instances
    - Reads credentials from Secret: `{gateway-name}-newt-cred`
-   - Deploys newt Deployment with WireGuard container (configurable via `NEWT_IMAGE`, default: fosrl/newt:1.10.0)
+   - Deploys newt Deployment with WireGuard container (configurable via `NEWT_IMAGE`, default: fosrl/newt:1.22.2)
    - Creates ClusterIP Service for WireGuard ports (51820, 51821 UDP)
    - All resources use OwnerReferences to Gateway for automatic cleanup
    - **Newt endpoint auto-derived**: If API is `api.example.com`, newt connects to `pangolin.example.com`
@@ -39,7 +39,7 @@ This is a **Kubernetes Gateway API controller** written in Go that bridges Kuber
    - Resources named by full hostname (e.g., "test.dev0ps.me") not namespace-indexed
    - **Hostname filtering**: Skips hostnames that don't match any Pangolin domain (prevents invalid resources like "test.example.com.dev0ps.me")
    - **Path-based target ownership**: Each HTTPRoute manages only targets matching its rule paths (prevents deletion loops)
-   - Creates targets pointing to Service ClusterIP addresses (`PUT /resource/{resourceId}/target`)
+   - Creates targets pointing to Service ClusterIP addresses (`PUT /public-resource/{resourceId}/target`)
    - **One target per HTTPRoute rule** (not per backend) with routing properties: path, pathMatchType, priority
    - Periodic reconciliation every 5 minutes to verify resource still exists
    - Auto-recreates resource if deleted from Pangolin
@@ -232,7 +232,7 @@ if c.Controller.NewtEndpoint == "" {
   PANGOLIN_API_KEY, PANGOLIN_ORG_ID (required)
   PANGOLIN_BASE_URL=https://api.pangolin.net/v1 (Integration API)
   NEWT_ENDPOINT=https://api.pangolin.net (optional, auto-derived from BASE_URL)
-  NEWT_IMAGE=docker.io/fosrl/newt:1.10.0
+  NEWT_IMAGE=docker.io/fosrl/newt:1.22.2
   GATEWAY_CLASS_NAME=pangolin
   WATCH_NAMESPACE="" (empty = all namespaces)
   LOG_LEVEL=info|debug
@@ -263,7 +263,7 @@ All confirmed from `references/pangolin/server/routers/integration.ts`. Bearer t
 
 **Site endpoints:**
 - `GET /org/{orgId}/pick-site-defaults` - Auto-allocate subnet, exit node, credentials
-- `PUT /org/{orgId}/site` - Create site (doesn't return credentials!)
+- `PUT /org/{orgId}/site` - Create site (the secret is only available at creation, never afterwards)
 - `GET /org/{orgId}/sites` - List sites (note: plural) — response: `{"data":{"sites":[...]}}`
 - `GET /org/{orgId}/site/{niceId}` - Get site by niceId
 - `GET /site/{siteId}` - Get site by numeric ID
@@ -273,12 +273,12 @@ All confirmed from `references/pangolin/server/routers/integration.ts`. Bearer t
 **Resource endpoints:**
 - `GET /org/{orgId}/resources` - List all resources — response: `{"data":{"resources":[...],"pagination":{...}}}`
   - Each resource includes embedded `targets[]` array with `{targetId, ip, port, enabled, healthStatus}`
-- `PUT /org/{orgId}/resource` - Create resource — response: `{"data": Resource}`
+- `PUT /org/{orgId}/public-resource` - Create resource — response: `{"data": Resource}`
 - `PUT /org/{orgId}/site/{siteId}/resource` - Create resource scoped to site
-- `GET /resource/{resourceId}` - Get resource by numeric ID
-- `POST /resource/{resourceId}` - Update resource fields (sso, skipToIdpId, name, subdomain, ssl, blockAccess, domainId, enabled, stickySession, maintenanceModeEnabled, maintenanceModeType, maintenanceTitle, maintenanceMessage, maintenanceEstimatedTime, postAuthPath)
-- `DELETE /resource/{resourceId}` - Delete resource
-- `POST /resource/{resourceId}/roles` - Set allowed roles (empty array = no role restrictions)
+- `GET /public-resource/{resourceId}` - Get resource by numeric ID
+- `POST /public-resource/{resourceId}` - Update resource fields (sso, skipToIdpId, name, subdomain, ssl, blockAccess, domainId, enabled, stickySession, maintenanceModeEnabled, maintenanceModeType, maintenanceTitle, maintenanceMessage, maintenanceEstimatedTime, postAuthPath)
+- `DELETE /public-resource/{resourceId}` - Delete resource
+- `POST /public-resource/{resourceId}/roles` - Set allowed roles (empty array = no role restrictions)
 
 **Site-Resource endpoints** (different from Resource — links a resource to a site):
 - `PUT /org/{orgId}/site-resource` - Create site-resource
@@ -290,17 +290,17 @@ All confirmed from `references/pangolin/server/routers/integration.ts`. Bearer t
 - `POST /site-resource/{siteResourceId}/roles` - Set roles on site-resource
 
 **Target endpoints:**
-- `PUT /resource/{resourceId}/target` - Create target — schema: `{siteId:int, ip:string, port:int, enabled:bool, path?, pathMatchType?, rewritePath?, rewritePathType?, priority?, hcEnabled?, ...}`
-- `GET /resource/{resourceId}/targets` - List targets — response: `{"data":{"targets":[...]}}`
+- `PUT /public-resource/{resourceId}/target` - Create target — schema: `{siteId:int, ip:string, port:int, enabled:bool, path?, pathMatchType?, rewritePath?, rewritePathType?, priority?, hcEnabled?, ...}`
+- `GET /public-resource/{resourceId}/targets` - List targets — response: `{"data":{"targets":[...]}}`
 - `GET /target/{targetId}` - Get target
 - `POST /target/{targetId}` - Update target
 - `DELETE /target/{targetId}` - Delete target
 
 **Resource routing rules:**
-- `PUT /resource/{resourceId}/rule` - Create routing rule
-- `GET /resource/{resourceId}/rules` - List rules
-- `POST /resource/{resourceId}/rule/{ruleId}` - Update rule
-- `DELETE /resource/{resourceId}/rule/{ruleId}` - Delete rule
+- `PUT /public-resource/{resourceId}/rule` - Create routing rule
+- `GET /public-resource/{resourceId}/rules` - List rules
+- `POST /public-resource/{resourceId}/rule/{ruleId}` - Update rule
+- `DELETE /public-resource/{resourceId}/rule/{ruleId}` - Delete rule
 
 **Domain/other:**
 - `GET /org/{orgId}/domains` - List domains — response: `{"data":{"domains":[...]}}`
@@ -319,7 +319,7 @@ Served at `pangolin.example.com/api/v1` (session cookie auth). **Not accessible 
   - UI API: Session cookie auth, used by web interface
   - Different capabilities and endpoints!
 - **No version endpoint on Integration API** — use `GetServerVersion()` (calls newt auth token endpoint) to detect server version
-- ❌ `PATCH /resource/{resourceId}` - Not supported in Integration API (only in UI API)
+- ❌ `PATCH /public-resource/{resourceId}` - Not supported; update with `POST /public-resource/{resourceId}`
 - ❌ `GET /v1/version` or similar - Does not exist on Integration API
 - **Resource schema** (createResource): `{name:string, http:boolean, protocol:"tcp"|"udp", domainId:string, subdomain?:string, stickySession?:boolean, postAuthPath?:string}`
   - For raw (non-HTTP) resources: `{name:string, http:false, protocol:"tcp"|"udp", proxyPort:int}` (requires `allow_raw_resources` flag)
@@ -333,7 +333,7 @@ Served at `pangolin.example.com/api/v1` (session cookie auth). **Not accessible 
     - Backward-compatible: old servers ignore unknown query params and return their default
   - `verifyLimits` middleware on mutating endpoints (SaaS builds only)
 - **SSO Configuration** (verified in Pangolin 1.15.4):
-  - **Working in Integration API**: `POST /resource/{resourceId}` with `{"sso":false,"skipToIdpId":null}`
+  - **Working in Integration API**: `POST /public-resource/{resourceId}` with `{"sso":false,"skipToIdpId":null}`
   - Controller implementation (v14+): Directly disables SSO via POST endpoint
   - Use annotation `gateway.pangolin.net/disable-sso=true` to disable SSO on resource creation
 - **Target schema**: `{siteId:int, ip:string, port:int, enabled:boolean, ...health check fields}`
@@ -343,7 +343,7 @@ Served at `pangolin.example.com/api/v1` (session cookie auth). **Not accessible 
 ## Common Pitfalls
 
 1. **Missing GatewayClass filter**: Gateway/Newt reconcilers check `gateway.Spec.GatewayClassName == r.ControllerClass`; route reconcilers must resolve parents with `resolveRouteParent()`
-2. **Credential loss**: CreateSite doesn't return credentials - use `pangolin.EnsureSite()` and write the Secret only when it reports `created`
+2. **Credential loss**: site credentials cannot be read back after creation - use `pangolin.EnsureSite()` and write the Secret only when it reports `created`
 3. **Wrong endpoint for newt**: Newt connects to `pangolin.example.com`, not `api.example.com/v1`
 4. **Finalizer deadlock**: Remove finalizer AFTER cleaning up Pangolin resources, not before
 5. **Service ClusterIP**: Targets use the Service's ClusterIP, not a DNS name (newt may not resolve cluster DNS)
