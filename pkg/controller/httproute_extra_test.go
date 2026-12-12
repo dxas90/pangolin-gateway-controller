@@ -143,7 +143,7 @@ func TestHTTPRoute_ReconcileTargets_InvalidSiteID_ReturnsError(t *testing.T) {
 		},
 	}
 
-	err := r.reconcileTargets(ctx, route, "res-1", "not-a-number", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "not-a-number", httpRouteOwnership(route), log)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid site ID")
 }
@@ -171,7 +171,7 @@ func TestHTTPRoute_ReconcileTargets_ListTargetsError_ReturnsError(t *testing.T) 
 
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return(nil, errors.New("api down"))
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to list existing targets")
 }
@@ -198,7 +198,7 @@ func TestHTTPRoute_ReconcileTargets_NoRules_NoTargets_Succeeds(t *testing.T) {
 	// No existing targets
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return([]map[string]interface{}{}, nil)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.NoError(t, err)
 	// No CreateTargetRaw or DeleteTarget calls expected
 	mockClient.AssertNotCalled(t, "CreateTargetRaw")
@@ -252,7 +252,7 @@ func TestHTTPRoute_ReconcileTargets_CreatesTarget(t *testing.T) {
 		map[string]interface{}{"targetId": "new-tgt-1"}, nil,
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.NoError(t, err)
 	mockClient.AssertCalled(t, "CreateTargetRaw", ctx, "res-1", mock.AnythingOfType("map[string]interface {}"))
 
@@ -317,7 +317,7 @@ func TestHTTPRoute_ReconcileTargets_ExistingTargetNoDrift_NotRecreated(t *testin
 	}
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return(existingTargets, nil)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.NoError(t, err)
 	mockClient.AssertNotCalled(t, "CreateTargetRaw")
 	mockClient.AssertNotCalled(t, "DeleteTarget")
@@ -385,7 +385,7 @@ func TestHTTPRoute_ReconcileTargets_PathMatchTypeDrift_ReplacesTarget(t *testing
 		map[string]interface{}{"targetId": "new-tgt"}, nil,
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.NoError(t, err)
 	mockClient.AssertCalled(t, "DeleteTarget", ctx, "stale-tgt")
 	mockClient.AssertCalled(t, "CreateTargetRaw", ctx, "res-1", mock.AnythingOfType("map[string]interface {}"))
@@ -444,7 +444,7 @@ func TestHTTPRoute_ReconcileTargets_OrphanedTarget_Deleted(t *testing.T) {
 	)
 	mockClient.On("DeleteTarget", ctx, "orphan-tgt").Return(nil)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.NoError(t, err)
 	mockClient.AssertCalled(t, "DeleteTarget", ctx, "orphan-tgt")
 }
@@ -483,7 +483,7 @@ func TestHTTPRoute_ReconcileTargets_ServiceNotFound_ReturnsError(t *testing.T) {
 
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return([]map[string]interface{}{}, nil)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to get service")
 }
@@ -527,7 +527,7 @@ func TestHTTPRoute_ReconcileTargets_ServiceHeadlessNoClusterIP_ReturnsError(t *t
 
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return([]map[string]interface{}{}, nil)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "has no ClusterIP")
 }
@@ -577,7 +577,7 @@ func TestHTTPRoute_ReconcileTargets_WeightOverridesPriority(t *testing.T) {
 		map[string]interface{}{"targetId": "tgt-w"}, nil,
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.NoError(t, err)
 
 	call := mockClient.Calls[1]
@@ -634,7 +634,7 @@ func TestHTTPRoute_ReconcileTargets_PathMatchRegex_SetOnTarget(t *testing.T) {
 		map[string]interface{}{"targetId": "regex-tgt"}, nil,
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.NoError(t, err)
 
 	call := mockClient.Calls[1]
@@ -680,7 +680,7 @@ func TestHTTPRoute_ReconcileTargets_ContextCancelled_BeforeListTargets(t *testin
 	// ListTargetsRaw will be called with the cancelled context; simulate context error
 	mockClient.On("ListTargetsRaw", mock.Anything, "res-1").Return(nil, context.Canceled)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", log)
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), log)
 	require.Error(t, err)
 }
 
@@ -1083,7 +1083,7 @@ func TestHTTPRoute_ReconcileTargets_PriorityDrift_ReplacesTarget(t *testing.T) {
 		map[string]interface{}{"targetId": "new-prio"}, nil,
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), ctrl.Log.WithName("test"))
 	require.NoError(t, err)
 	mockClient.AssertCalled(t, "DeleteTarget", ctx, "stale-prio")
 
@@ -1155,7 +1155,7 @@ func TestHTTPRoute_ReconcileTargets_MethodDrift_ReplacesTarget(t *testing.T) {
 		map[string]interface{}{"targetId": "new-method"}, nil,
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), ctrl.Log.WithName("test"))
 	require.NoError(t, err)
 	mockClient.AssertCalled(t, "DeleteTarget", ctx, "stale-method")
 
@@ -1225,7 +1225,7 @@ func TestHTTPRoute_ReconcileTargets_DeleteDriftedTargetFails_StillCreates(t *tes
 		map[string]interface{}{"targetId": "new-tgt"}, nil,
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), ctrl.Log.WithName("test"))
 	require.NoError(t, err, "a failed delete of a drifted target must not abort reconcile")
 	mockClient.AssertCalled(t, "CreateTargetRaw", ctx, "res-1", mock.AnythingOfType("map[string]interface {}"))
 }
@@ -1253,7 +1253,7 @@ func TestHTTPRoute_ReconcileTargets_RuleWithNoBackends_Skipped(t *testing.T) {
 
 	mockClient.On("ListTargetsRaw", ctx, "res-1").Return([]map[string]interface{}{}, nil)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), ctrl.Log.WithName("test"))
 	require.NoError(t, err)
 	mockClient.AssertNotCalled(t, "CreateTargetRaw")
 }
@@ -1300,7 +1300,7 @@ func TestHTTPRoute_ReconcileTargets_CrossNamespaceBackendRef(t *testing.T) {
 		map[string]interface{}{"targetId": "cross-ns-tgt"}, nil,
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), ctrl.Log.WithName("test"))
 	require.NoError(t, err, "cross-namespace service reference must resolve correctly")
 
 	// Verify the target uses the cross-namespace service's ClusterIP
@@ -1367,7 +1367,7 @@ func TestHTTPRoute_ReconcileTargets_NilPortBackendRef_Skipped(t *testing.T) {
 		map[string]interface{}{"targetId": "tgt-valid"}, nil,
 	).Once()
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), ctrl.Log.WithName("test"))
 	require.NoError(t, err, "nil port backend must be skipped, not error")
 	// Only one CreateTargetRaw call — for the valid backend
 	mockClient.AssertNumberOfCalls(t, "CreateTargetRaw", 1)
@@ -1408,7 +1408,7 @@ func TestHTTPRoute_ReconcileTargets_CreateTargetFails_ReturnsError(t *testing.T)
 		nil, errors.New("pangolin 503"),
 	)
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), ctrl.Log.WithName("test"))
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to create target")
 }
@@ -1649,6 +1649,6 @@ func TestHTTPRoute_ReconcileTargets_OrphanDeleteFails_ContinuesReconcile(t *test
 	// Orphan delete fails — must NOT cause reconcile to error
 	mockClient.On("DeleteTarget", ctx, "orphan-tgt").Return(errors.New("delete timeout"))
 
-	err := r.reconcileTargets(ctx, route, "res-1", "42", ctrl.Log.WithName("test"))
+	_, err := r.reconcileTargets(ctx, route, "res-1", "42", httpRouteOwnership(route), ctrl.Log.WithName("test"))
 	require.NoError(t, err, "orphan delete failure must not abort reconcile")
 }

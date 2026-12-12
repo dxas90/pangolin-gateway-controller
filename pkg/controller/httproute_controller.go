@@ -45,10 +45,8 @@ func (r *HTTPRouteReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 	})
 }
 
-// releaseHTTPRoute removes a deleted HTTPRoute's state from Pangolin. An
-// HTTPRoute shares its hostnames' resources with other HTTPRoutes, so it
-// releases only the targets on its own rule paths, and deletes a resource only
-// once no targets remain on it.
+// releaseHTTPRoute removes a deleted HTTPRoute's state from Pangolin: on every
+// hostname it lists or programmed earlier, the targets it owns.
 func (r *HTTPRouteReconciler) releaseHTTPRoute(ctx context.Context, route *gatewayv1.HTTPRoute, log logr.Logger) error {
 	log.Info("Deleting HTTPRoute targets from Pangolin")
 
@@ -59,23 +57,54 @@ func (r *HTTPRouteReconciler) releaseHTTPRoute(ctx context.Context, route *gatew
 		// Continue with no resources — don't block deletion entirely.
 	}
 
+	recorded := recordedProgram(route, log)
+	hostnames := sortedHostnames(specProgram(route).merged(recorded))
+	return r.releaseHostnames(ctx, route, hostnames, recorded, resources, log)
+}
+
+func sortedHostnames(state programmedState) []string {
+	set := make(map[string]bool, len(state))
+	for hostname := range state {
+		set[hostname] = true
+	}
+	return sortedKeys(set)
+}
+
+// releaseHostnames removes the targets the route owns from each hostname's
+// resource. An HTTPRoute shares its hostnames' resources with other
+// HTTPRoutes, so it releases only its own targets, and deletes a resource only
+// once no targets remain on it.
+func (r *HTTPRouteReconciler) releaseHostnames(
+	ctx context.Context,
+	route *gatewayv1.HTTPRoute,
+	hostnames []string,
+	recorded programmedState,
+	resources pangolin.Resources,
+	log logr.Logger,
+) error {
 	var deletionErrors []error
 
-	for _, hostname := range route.Spec.Hostnames {
+	for _, hostname := range hostnames {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		resource, found := resources.ByName(string(hostname))
+		resource, found := resources.ByName(hostname)
 		if !found {
 			log.Info("Resource not found, skipping target deletion", "hostname", hostname)
 			continue
 		}
 		resourceID := resource.ID
 
-		// Release only the targets on this route's paths: other HTTPRoutes may
-		// share the hostname's resource and keep their own targets.
-		released, err := releaseTargets(ctx, r.PangolinClient, resourceID, httpRouteOwnership(route), log)
+		paths, err := r.ownedPaths(ctx, route, hostname, recorded)
+		if err != nil {
+			deletionErrors = append(deletionErrors, err)
+			continue
+		}
+
+		// Release only this route's targets: other HTTPRoutes may share the
+		// hostname's resource and keep their own.
+		released, err := releaseTargets(ctx, r.PangolinClient, resourceID, ownsPaths(paths...), log)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -104,6 +133,29 @@ func (r *HTTPRouteReconciler) releaseHTTPRoute(ctx context.Context, route *gatew
 	return nil
 }
 
+// releaseDroppedHostnames cleans up the hostnames the route programmed
+// earlier and no longer lists.
+func (r *HTTPRouteReconciler) releaseDroppedHostnames(
+	ctx context.Context,
+	route *gatewayv1.HTTPRoute,
+	recorded programmedState,
+	resources pangolin.Resources,
+	log logr.Logger,
+) error {
+	current := specProgram(route)
+	var dropped []string
+	for _, hostname := range sortedHostnames(recorded) {
+		if _, listed := current[hostname]; !listed {
+			dropped = append(dropped, hostname)
+		}
+	}
+	if len(dropped) == 0 {
+		return nil
+	}
+	log.Info("Releasing hostnames no longer listed by the HTTPRoute", "hostnames", dropped)
+	return r.releaseHostnames(ctx, route, dropped, recorded, resources, log)
+}
+
 // reconcileHTTPRoute reconciles the HTTPRoute with Pangolin
 func (r *HTTPRouteReconciler) reconcileHTTPRoute(ctx context.Context, route *gatewayv1.HTTPRoute, log logr.Logger) (ctrl.Result, error) {
 	if len(route.Spec.ParentRefs) == 0 {
@@ -129,8 +181,24 @@ func (r *HTTPRouteReconciler) reconcileHTTPRoute(ctx context.Context, route *gat
 	}
 	gateway, siteIDStr := parent.Gateway, parent.SiteID
 
+	// What the route programmed before this reconcile. It still owns that
+	// state, including paths and hostnames since edited out of the spec.
+	recorded := recordedProgram(route, log)
+
 	if len(route.Spec.Hostnames) == 0 {
 		log.Info("No hostnames specified, cannot create resources")
+		if len(recorded) > 0 {
+			resources, err := pangolin.FetchResources(ctx, r.PangolinClient)
+			if err != nil {
+				return ctrl.Result{}, fmt.Errorf("failed to list resources: %w", err)
+			}
+			if err := r.releaseDroppedHostnames(ctx, route, recorded, resources, log); err != nil {
+				return ctrl.Result{RequeueAfter: 30 * time.Second}, err
+			}
+			if err := recordProgram(ctx, r.Client, route, programmedState{}, log); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
 		r.updateRouteStatus(ctx, route, false, "NoHostnames", "HTTPRoute has no hostnames configured")
 		return ctrl.Result{RequeueAfter: 5 * time.Minute}, nil
 	}
@@ -149,7 +217,14 @@ func (r *HTTPRouteReconciler) reconcileHTTPRoute(ctx context.Context, route *gat
 	// Update gauge with current total Pangolin resources
 	metrics.PangolinResources.Set(float64(len(resources)))
 
+	// Record what is about to be programmed before touching Pangolin, so an
+	// interrupted reconcile cannot leave state the route does not remember.
+	if err := recordProgram(ctx, r.Client, route, recorded.merged(specProgram(route)), log); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	processedHostnames := 0
+	undeleted := 0
 	for _, hostname := range route.Spec.Hostnames {
 		_, _, err := extractSubdomainFromDomains(string(hostname), domains)
 		if err != nil {
@@ -183,7 +258,13 @@ func (r *HTTPRouteReconciler) reconcileHTTPRoute(ctx context.Context, route *gat
 			}
 		}
 
-		if err := r.reconcileTargets(ctx, route, resourceID, siteIDStr, log); err != nil {
+		paths, err := r.ownedPaths(ctx, route, string(hostname), recorded)
+		if err != nil {
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, err
+		}
+		pending, err := r.reconcileTargets(ctx, route, resourceID, siteIDStr, ownsPaths(paths...), log)
+		undeleted += pending
+		if err != nil {
 			// If the site was deleted in Pangolin, clear the site-id label on the
 			// parent Gateway. The gateway-site controller watches label changes via
 			// LabelChangedPredicate and will immediately recreate the site.
@@ -198,6 +279,18 @@ func (r *HTTPRouteReconciler) reconcileHTTPRoute(ctx context.Context, route *gat
 			return ctrl.Result{RequeueAfter: 30 * time.Second}, err
 		}
 		processedHostnames++
+	}
+
+	// Everything the spec asks for is in place: drop what it no longer asks
+	// for, then shrink the record to the current spec.
+	if err := r.releaseDroppedHostnames(ctx, route, recorded, resources, log); err != nil {
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, err
+	}
+	if undeleted > 0 {
+		// Keep the wider record: the next reconcile retries the cleanup.
+		log.Info("Some stale targets could not be deleted, will retry", "count", undeleted)
+	} else if err := recordProgram(ctx, r.Client, route, specProgram(route), log); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	if processedHostnames == 0 {

@@ -157,6 +157,10 @@ changes to shared behaviour belong.
   on its own rule paths (`ownsPaths(...)`)
 - The same rule is used on reconcile and on delete
 - Pangolin targets carry no labels: ownership cannot be stored on the target
+- An HTTPRoute therefore records what it programmed (hostname → paths) in the
+  `gateway.pangolin.net/programmed` annotation (`httproute_programmed.go`). It
+  also owns recorded paths and hostnames that were edited out of its spec, until
+  they are cleaned up — unless another HTTPRoute now declares that path
 
 #### Credential Preservation (CRITICAL)
 

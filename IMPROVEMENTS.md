@@ -250,22 +250,27 @@ See `CHANGELOG.md` for the behaviour changes that came with it.
 
 ---
 
-### 11b. HTTPRoute Does Not Remember What It Programmed ⏳
+### 11b. HTTPRoute Remembers What It Programmed ✅
 
-**Status**: Open (known gap, predates the shared modules)
+**Status**: Implemented (`pkg/controller/httproute_programmed.go`)
 
-An HTTPRoute owns the targets on its *current* rule paths, on the resources of
-its *current* hostnames. Nothing records what it programmed before, so:
+An HTTPRoute used to own only the targets on its *current* rule paths, on the
+resources of its *current* hostnames, so a path or hostname edited out of the
+spec left its targets (and resource) behind in Pangolin.
 
-- changing a rule path (`/old` → `/new`) leaves the `/old` target in Pangolin,
-  still receiving traffic;
-- removing a hostname from the route leaves that hostname's resource and
-  targets in Pangolin.
+The route now records the hostnames and paths it has programmed in the
+`gateway.pangolin.net/programmed` annotation (Pangolin targets carry no labels,
+so the record has to live on the route):
 
-Deleting the route does not clean these up either. Fixing it needs the route to
-persist its programmed hostnames and paths (for example in an annotation),
-because Pangolin targets carry no labels. Both cases are pinned as skipped tests
-in `pkg/controller/route_corner_cases_test.go`.
+- the record is widened before Pangolin is touched and shrunk to the current
+  spec only after stale targets and dropped hostnames were cleaned up;
+- a failed cleanup keeps the wider record, so it is retried, and delete
+  releases everything in the record as well as the spec;
+- a previously programmed path that another HTTPRoute now declares for the
+  same hostname has changed hands and is left alone;
+- routes programmed before the record existed behave as before and get the
+  annotation on their next reconcile. State they left behind earlier is not
+  recovered.
 
 ### 12. Comprehensive Godoc 🔄
 

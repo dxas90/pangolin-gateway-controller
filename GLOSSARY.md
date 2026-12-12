@@ -53,7 +53,12 @@ HTTPRoute that lists that hostname.
 **Target ownership**: which targets on a resource belong to a route, and so
 which ones it may delete. A GRPCRoute or TCPRoute owns every target on its
 resource. An HTTPRoute owns the targets on its own rule paths, because the
-resource is shared.
+resource is shared; that includes paths it programmed earlier and has since
+dropped, until they are cleaned up.
+
+**Programmed record**: the hostnames and rule paths an HTTPRoute has programmed
+in Pangolin, kept in its `gateway.pangolin.net/programmed` annotation. It is how
+the route finds state left over from a path or hostname edited out of its spec.
 
 **Target set**: the targets a route wants on a resource. *Syncing* a target set
 makes Pangolin match it: missing targets are created, drifted or disabled ones

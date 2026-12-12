@@ -378,10 +378,6 @@ func TestRouteCorners_HTTPMixedHostnamesProgramOnlyTheValidOnes(t *testing.T) {
 }
 
 func TestRouteCorners_HTTPPathChangeMovesTheTarget(t *testing.T) {
-	// Known gap, present before the shared modules too: an HTTPRoute keeps no
-	// record of what it programmed, so state for a path or hostname that was
-	// edited out of the spec stays in Pangolin. See IMPROVEMENTS.md.
-	t.Skip("known gap: HTTPRoute does not remember previously programmed hostnames/paths")
 	w := newRouteWorld(t,
 		gatewayWith("gw", lifecycleClass, "42"),
 		service("web", "10.0.0.1", 80),
@@ -429,10 +425,6 @@ func TestRouteCorners_GRPCAndTCPRoutesOfTheSameNameDoNotCollide(t *testing.T) {
 }
 
 func TestRouteCorners_HTTPHostnameRemovedReleasesItsResource(t *testing.T) {
-	// Known gap, present before the shared modules too: an HTTPRoute keeps no
-	// record of what it programmed, so state for a path or hostname that was
-	// edited out of the spec stays in Pangolin. See IMPROVEMENTS.md.
-	t.Skip("known gap: HTTPRoute does not remember previously programmed hostnames/paths")
 	route := httpRoute("site", "app.example.com", "/", "web", parent("gw"))
 	route.Spec.Hostnames = append(route.Spec.Hostnames, "old.example.com")
 	w := newRouteWorld(t, gatewayWith("gw", lifecycleClass, "42"), service("web", "10.0.0.1", 80), route)
@@ -510,4 +502,181 @@ func TestRouteCorners_HTTPRouteWithManyRulesAndOddWeightsIsProgrammed(t *testing
 		assert.GreaterOrEqual(t, p, 1)
 		assert.LessOrEqual(t, p, 1000)
 	}
+}
+
+// --- what an HTTPRoute remembers having programmed --------------------------------
+
+func programmed(t *testing.T, w *routeWorld, name string) string {
+	t.Helper()
+	route := &gatewayv1.HTTPRoute{}
+	w.get(name, route)
+	return route.Annotations[ProgrammedAnnotation]
+}
+
+func setPath(t *testing.T, w *routeWorld, name, path string) {
+	t.Helper()
+	route := &gatewayv1.HTTPRoute{}
+	w.get(name, route)
+	route.Spec.Rules[0].Matches[0].Path.Value = &path
+	require.NoError(t, w.k8s.Update(w.ctx, route))
+}
+
+func TestRouteCorners_HTTPRecordsWhatItProgrammed(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		httpRoute("site", "app.example.com", "/old", "web", parent("gw")),
+	)
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"app.example.com":["/old"]}`, programmed(t, w, "site"))
+
+	setPath(t, w, "site", "/new")
+	_, err = w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"app.example.com":["/new"]}`, programmed(t, w, "site"), "the record shrinks once /old is cleaned up")
+}
+
+func TestRouteCorners_HTTPFailedCleanupIsRememberedAndRetried(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		httpRoute("site", "app.example.com", "/old", "web", parent("gw")),
+	)
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	res, _ := w.resourceNamed("app.example.com")
+
+	setPath(t, w, "site", "/new")
+	w.fp.FailOn("DeleteTarget", &pangolin.APIError{StatusCode: 503, Message: "unavailable"})
+	_, err = w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err, "the new path is served even though the old one could not be removed")
+	assert.Equal(t, []string{"10.0.0.1:80 /new", "10.0.0.1:80 /old"}, endpoints(w.fp, res.ID))
+	assert.JSONEq(t, `{"app.example.com":["/new","/old"]}`, programmed(t, w, "site"))
+
+	w.fp.FailOn("DeleteTarget", nil)
+	_, err = w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"10.0.0.1:80 /new"}, endpoints(w.fp, res.ID))
+	assert.JSONEq(t, `{"app.example.com":["/new"]}`, programmed(t, w, "site"))
+}
+
+func TestRouteCorners_HTTPDeleteAlsoReleasesWhatWasNeverCleanedUp(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		httpRoute("site", "app.example.com", "/old", "web", parent("gw")),
+	)
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+
+	setPath(t, w, "site", "/new")
+	w.fp.FailOn("DeleteTarget", &pangolin.APIError{StatusCode: 503, Message: "unavailable"})
+	_, err = w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	w.fp.FailOn("DeleteTarget", nil)
+
+	route := &gatewayv1.HTTPRoute{}
+	w.get("site", route)
+	require.NoError(t, w.k8s.Delete(w.ctx, route))
+	_, err = w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+	assert.Empty(t, w.fp.Resources(), "both the /new and the leftover /old target went, and the resource with them")
+}
+
+func TestRouteCorners_HTTPPathTakenOverByAnotherRouteIsLeftAlone(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		service("api", "10.0.0.2", 80),
+		httpRoute("first", "app.example.com", "/shared", "web", parent("gw")),
+	)
+	_, err := w.http.Reconcile(w.ctx, request("first"))
+	require.NoError(t, err)
+	res, _ := w.resourceNamed("app.example.com")
+
+	// "first" moves off /shared and "second" takes the path over before
+	// "first" is reconciled again.
+	setPath(t, w, "first", "/moved")
+	require.NoError(t, w.k8s.Create(w.ctx, httpRoute("second", "app.example.com", "/shared", "api", parent("gw"))))
+	_, err = w.http.Reconcile(w.ctx, request("second"))
+	require.NoError(t, err)
+	_, err = w.http.Reconcile(w.ctx, request("first"))
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"10.0.0.1:80 /moved", "10.0.0.2:80 /shared"}, endpoints(w.fp, res.ID))
+	assert.JSONEq(t, `{"app.example.com":["/moved"]}`, programmed(t, w, "first"))
+}
+
+func TestRouteCorners_HTTPDroppedHostnameStillUsedByAnotherRouteKeepsItsResource(t *testing.T) {
+	both := httpRoute("both", "app.example.com", "/", "web", parent("gw"))
+	both.Spec.Hostnames = append(both.Spec.Hostnames, "shared.example.com")
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		service("api", "10.0.0.2", 80),
+		both,
+		httpRoute("other", "shared.example.com", "/api", "api", parent("gw")),
+	)
+	for _, name := range []string{"both", "other"} {
+		_, err := w.http.Reconcile(w.ctx, request(name))
+		require.NoError(t, err)
+	}
+	shared, _ := w.resourceNamed("shared.example.com")
+	require.Equal(t, []string{"10.0.0.1:80 /", "10.0.0.2:80 /api"}, endpoints(w.fp, shared.ID))
+
+	live := &gatewayv1.HTTPRoute{}
+	w.get("both", live)
+	live.Spec.Hostnames = []gatewayv1.Hostname{"app.example.com"}
+	require.NoError(t, w.k8s.Update(w.ctx, live))
+	_, err := w.http.Reconcile(w.ctx, request("both"))
+	require.NoError(t, err)
+
+	assert.True(t, w.fp.HasResource(shared.ID))
+	assert.Equal(t, []string{"10.0.0.2:80 /api"}, endpoints(w.fp, shared.ID))
+}
+
+func TestRouteCorners_HTTPAllHostnamesRemovedReleasesEverything(t *testing.T) {
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		httpRoute("site", "app.example.com", "/", "web", parent("gw")),
+	)
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+
+	live := &gatewayv1.HTTPRoute{}
+	w.get("site", live)
+	live.Spec.Hostnames = nil
+	require.NoError(t, w.k8s.Update(w.ctx, live))
+	_, err = w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+
+	assert.Empty(t, w.fp.Resources())
+	assert.Empty(t, programmed(t, w, "site"))
+}
+
+func TestRouteCorners_HTTPRouteFromBeforeTheRecordIsAdopted(t *testing.T) {
+	// A route programmed by an older controller has targets but no record.
+	w := newRouteWorld(t,
+		gatewayWith("gw", lifecycleClass, "42"),
+		service("web", "10.0.0.1", 80),
+		httpRoute("site", "app.example.com", "/", "web", parent("gw")),
+	)
+	res := w.fp.SeedResource(map[string]interface{}{"name": "app.example.com"})
+	w.fp.SeedTarget(res, map[string]interface{}{
+		"ip": "10.0.0.1", "port": 80, "siteId": 42, "enabled": true,
+		"path": "/", "pathMatchType": "prefix", "priority": 110, "method": "http",
+	})
+	w.fp.SeedTarget(res, map[string]interface{}{
+		"ip": "10.9.9.9", "port": 80, "siteId": 42, "enabled": true,
+		"path": "/someone-else", "pathMatchType": "prefix", "priority": 110, "method": "http",
+	})
+
+	_, err := w.http.Reconcile(w.ctx, request("site"))
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"10.0.0.1:80 /", "10.9.9.9:80 /someone-else"}, endpoints(w.fp, res), "nothing is replaced or removed")
+	assert.Equal(t, 0, w.fp.Calls("DeleteTarget")+w.fp.Calls("CreateTargetRaw"))
+	assert.JSONEq(t, `{"app.example.com":["/"]}`, programmed(t, w, "site"))
 }
