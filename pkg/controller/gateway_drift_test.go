@@ -20,6 +20,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
+	gatewayv1beta1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 )
 
 // findCondition returns the condition with the given type from a slice, or nil.
@@ -37,6 +38,7 @@ func makeGatewayTestScheme() *runtime.Scheme {
 	_ = corev1.AddToScheme(s)
 	_ = appsv1.AddToScheme(s)
 	_ = gatewayv1.Install(s)
+	_ = gatewayv1beta1.Install(s)
 	return s
 }
 

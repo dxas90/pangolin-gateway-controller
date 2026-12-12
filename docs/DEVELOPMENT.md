@@ -54,10 +54,18 @@ pangolin-gateway-controller/
 │   │   ├── gateway_controller.go         # Gateway reconciler (site + credentials)
 │   │   ├── newt_controller.go            # Newt VPN reconciler (WireGuard deployment)
 │   │   ├── httproute_controller.go       # HTTPRoute reconciler
-│   │   ├── httproute_helpers.go          # HTTPRoute helper functions
-│   │   ├── httproute_targets.go          # HTTPRoute target reconciliation
-│   │   ├── httproute_status.go           # HTTPRoute status updates
+│   │   ├── httproute_helpers.go          # HTTPRoute resource creation and drift
+│   │   ├── httproute_targets.go          # HTTPRoute desired targets
+│   │   ├── httproute_status.go           # HTTPRoute status
 │   │   ├── grpcroute_controller.go       # GRPCRoute reconciler (TCP/UDP)
+│   │   ├── grpcroute_resources.go        # GRPCRoute resource creation
+│   │   ├── grpcroute_targets.go          # GRPCRoute desired targets
+│   │   ├── grpcroute_status.go           # GRPCRoute status
+│   │   ├── tcproute_controller.go        # TCPRoute reconciler
+│   │   ├── route_lifecycle.go            # Shared: reconcile shell, parents, status, resource binding
+│   │   ├── target_set.go                 # Shared: target sync and ownership
+│   │   ├── backend.go                    # Shared: backendRef → Service → ClusterIP
+│   │   ├── gateway_site.go               # Shared: Gateway ↔ site binding
 │   │   ├── gatewayclass_controller.go    # GatewayClass reconciler
 │   │   ├── healthcheck.go                # Readiness probe with live API check
 │   │   ├── ratelimiter.go                # Exponential backoff rate limiter
@@ -67,12 +75,15 @@ pangolin-gateway-controller/
 │   ├── pangolin/
 │   │   ├── client.go                     # Pangolin REST API client
 │   │   ├── interface.go                  # ClientInterface definition
+│   │   ├── resources.go                  # Typed resource lookup, create-or-adopt, delete-if-exists
+│   │   ├── sites.go                      # EnsureSite, FindSite, DeleteSiteIfExists
 │   │   ├── errors.go                     # PangolinAPIError type
 │   │   └── circuit_breaker.go            # Circuit breaker for API calls
 │   └── testutil/
 │       ├── envtest.go                    # Envtest base suite
 │       ├── fixtures.go                   # Test data builders
-│       └── mock_pangolin.go              # Mock Pangolin client
+│       ├── fake_pangolin.go              # In-memory Pangolin (preferred for new tests)
+│       └── mock_pangolin.go              # testify mock of the Pangolin client
 ├── config/
 │   ├── gatewayclass.yaml                 # GatewayClass definition
 │   ├── rbac.yaml                         # RBAC permissions

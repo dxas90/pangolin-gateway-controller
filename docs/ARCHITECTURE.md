@@ -98,14 +98,47 @@ A Go client library wrapping the Pangolin Integration API:
 4. **Service**: Create ClusterIP Service exposing UDP ports 51820/51821
 5. **Cleanup**: OwnerReferences on all child resources enable automatic garbage collection
 
-### HTTPRoute Reconciliation
+### Route Reconciliation (HTTPRoute, GRPCRoute, TCPRoute)
 
-1. **Watch**: Controller watches HTTPRoute resources
-2. **Parent Lookup**: Find parent Gateway labels to get Pangolin resource ID
-3. **Idempotency Check**: Use `ListResources()` to find existing resource by subdomain before creating
-4. **Target Sync**: Create, update, or delete backend targets; detect drift (path, priority, method)
-5. **Rule Sync**: Create routing rules based on path, header, and hostname matches
-6. **Status Update**: Update HTTPRoute parent status per parent Gateway
+All three route kinds run the same route lifecycle
+(`pkg/controller/route_lifecycle.go`); each kind supplies only the Pangolin
+state it wants. Terms are defined in [GLOSSARY.md](../GLOSSARY.md).
+
+1. **Watch**: Controller watches the route resources
+2. **Lifecycle**: Fetch the route, add the finalizer, record outcome metrics
+3. **Parent Lookup**: Resolve each `parentRef` to a Gateway. A parent that is
+   not a Gateway of this controller's GatewayClass is skipped and gets no
+   status. The Pangolin site ID is read from the Gateway's
+   `gateway.pangolin.net/site-id` label; without it the route waits
+4. **Resource**: Find or create the Pangolin resource
+   - HTTPRoute: one resource per hostname, named after it and shared by every
+     HTTPRoute listing that hostname
+   - GRPCRoute / TCPRoute: one resource per route, bound through the route's
+     `gateway.pangolin.net/resource-id` label; adopted by name if the label was
+     lost, recreated if deleted in Pangolin
+5. **Target Sync**: Resolve backendRefs to Service ClusterIPs and sync the
+   route's target set (`pkg/controller/target_set.go`): create missing targets,
+   replace drifted or disabled ones, delete orphans the route owns
+6. **Status Update**: Write `Accepted` (and, for TCPRoute, `ResolvedRefs`) per
+   parent, keyed by controller name and parentRef
+7. **Cleanup**: On deletion, release the route's Pangolin state, then remove
+   the finalizer. An HTTPRoute releases only the targets on its own rule paths
+   and deletes the shared resource once no targets remain; a GRPCRoute or
+   TCPRoute deletes its resource
+
+If Pangolin reports the site gone while syncing targets, the route clears the
+Gateway's site-ID label so the Gateway reconciler recreates the site.
+
+## Module Map
+
+| Module | File | Owns |
+|---|---|---|
+| Route lifecycle | `pkg/controller/route_lifecycle.go` | Reconcile shell, finalizer, parent resolution, parent status, per-route resource binding |
+| Target set | `pkg/controller/target_set.go` | Target matching, drift, orphan cleanup, target ownership |
+| Backend resolution | `pkg/controller/backend.go` | backendRef → Service → ClusterIP |
+| Gateway site binding | `pkg/controller/gateway_site.go` | Site name, site-ID label, newt credentials Secret layout, site invalidation |
+| Pangolin seam | `pkg/pangolin/resources.go`, `sites.go` | Typed lookups, create-or-adopt, delete-if-exists, credential preservation, site-gone detection |
+| Pangolin client | `pkg/pangolin/client.go` | HTTP transport, auth, pagination, response envelope, circuit breaker |
 
 ## Data Flow
 
@@ -133,10 +166,10 @@ A Go client library wrapping the Pangolin Integration API:
                           │
                           ▼
 ┌──────────────────────────────────────────────────────────┐
-│ HTTPRoute Reconciler:                                    │
-│ 1. Get resource ID from parent Gateway labels            │
-│ 2. Create Targets for each backend service (ClusterIP)   │
-│ 3. Create Rules with path/header/hostname conditions     │
+│ Route Reconcilers (HTTPRoute, GRPCRoute, TCPRoute):      │
+│ 1. Get site ID from parent Gateway's site-id label       │
+│ 2. Find or create the Pangolin resource                  │
+│ 3. Sync targets for each backend service (ClusterIP)     │
 │ 4. Detect and correct configuration drift                │
 └──────────────────────────────────────────────────────────┘
                           │
@@ -176,8 +209,8 @@ A Go client library wrapping the Pangolin Integration API:
 
 ## Performance
 
-- **Field Indexing**: `O(1)` lookups for Gateway-by-class and Route-by-parent-Gateway
+- **Field Indexing**: Gateways are indexed by GatewayClass name (`pkg/controller/indexes.go`). Routes are not indexed by parent Gateway
 - **Concurrent Reconciliation**: 3–5 workers per controller
 - **Controller-Runtime Cache**: Kubernetes resources cached locally, reducing API server load
 - **Rate Limiting**: Client-side token-bucket + exponential backoff rate limiter
-- **Pagination**: `limit`/`offset` pagination for Pangolin list endpoints
+- **Pagination**: sites and resources are listed with `pageSize`/`page` (Pangolin 1.16+); targets with `limit`/`offset`

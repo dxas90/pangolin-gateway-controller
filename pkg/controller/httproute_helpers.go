@@ -32,17 +32,6 @@ func extractSubdomainFromDomains(hostname string, domains []map[string]interface
 	return "", "", fmt.Errorf("no matching domain found for hostname %s", hostname)
 }
 
-// isSiteGoneError returns true when err indicates that the Pangolin site referenced
-// by a target no longer exists (404 "Site with ID N not found"). This happens when
-// a site is deleted directly in Pangolin after the Gateway was last reconciled.
-func isSiteGoneError(err error) bool {
-	if err == nil {
-		return false
-	}
-	apiErr, ok := pangolin.AsAPIError(err)
-	return ok && apiErr.IsNotFound() && strings.Contains(apiErr.Message, "Site")
-}
-
 // numericToString converts numeric interface values to string for comparison
 func numericToString(v interface{}) string {
 	switch n := v.(type) {
@@ -67,40 +56,6 @@ func sanitizeEventMessage(err error) string {
 		return msg[:200] + "..."
 	}
 	return msg
-}
-
-// findExistingResourceBySubdomainFromMap looks up a resource ID from a pre-fetched name map.
-// Returns empty string if not found or if resourcesByName is nil.
-func (r *HTTPRouteReconciler) findExistingResourceBySubdomainFromMap(hostname string, resourcesByName map[string]string) string {
-	if resourcesByName == nil {
-		return ""
-	}
-	return resourcesByName[hostname]
-}
-
-// findExistingResourceBySubdomainAPI checks if a resource with the given hostname already exists
-// by calling the Pangolin API. Used during deletion when no cached map is available.
-func (r *HTTPRouteReconciler) findExistingResourceBySubdomainAPI(ctx context.Context, hostname string, log logr.Logger) (string, error) {
-	resources, err := r.PangolinClient.ListResources(ctx)
-	if err != nil {
-		return "", fmt.Errorf("failed to list resources: %w", err)
-	}
-
-	for _, resource := range resources {
-		if resName, ok := resource["name"].(string); ok {
-			if resName == hostname {
-				raw := resource["resourceId"]
-				if raw == nil {
-					continue
-				}
-				resourceID := fmt.Sprintf("%v", raw)
-				log.V(1).Info("Found existing resource with matching hostname", "resourceID", resourceID, "hostname", hostname)
-				return resourceID, nil
-			}
-		}
-	}
-
-	return "", nil
 }
 
 // createPangolinResourceForHostname creates a new resource in Pangolin for a specific hostname
@@ -130,36 +85,14 @@ func (r *HTTPRouteReconciler) createPangolinResourceForHostname(ctx context.Cont
 		"stickySession": false,
 	}
 
-	var resourceID string
-	respData, createErr := r.PangolinClient.CreateResource(ctx, resourceData)
-	if createErr != nil {
-		// On 409 conflict, another reconcile just created this resource concurrently.
-		// Find and adopt it instead of failing so convergence is immediate.
-		if apiErr, ok := pangolin.AsAPIError(createErr); ok && apiErr.IsConflict() {
-			if resources, listErr := r.PangolinClient.ListResources(ctx); listErr == nil {
-				for _, res := range resources {
-					if name, _ := res["name"].(string); name == resourceName {
-						if id := fmt.Sprintf("%v", res["resourceId"]); id != "" && id != "<nil>" {
-							log.Info("Adopted existing resource after creation conflict", "resourceID", id, "hostname", hostname)
-							resourceID = id
-							break
-						}
-					}
-				}
-			}
-		}
-		if resourceID == "" {
-			return "", fmt.Errorf("failed to create resource: %w", createErr)
-		}
-	} else {
-		rawID := respData["resourceId"]
-		if rawID == nil {
-			return "", fmt.Errorf("no resourceId in response")
-		}
-		resourceID = fmt.Sprintf("%v", rawID)
-		if resourceID == "" {
-			return "", fmt.Errorf("no resourceId in response")
-		}
+	// A 409 means another reconcile created this hostname's resource
+	// concurrently; it is adopted so convergence is immediate.
+	resourceID, adopted, err := pangolin.CreateOrAdoptResource(ctx, r.PangolinClient, resourceData)
+	if err != nil {
+		return "", err
+	}
+	if adopted {
+		log.Info("Adopted existing resource after creation conflict", "resourceID", resourceID, "hostname", hostname)
 	}
 
 	headers := r.extractHeadersFromRoute(route, log)
@@ -222,18 +155,10 @@ func (r *HTTPRouteReconciler) extractHeadersFromRoute(route *gatewayv1.HTTPRoute
 
 // verifyOrUpdateResource checks if an existing Pangolin resource config matches
 // the desired state and updates it if there is drift. Uses the already-fetched
-// allResources slice to avoid an extra API call.
-func (r *HTTPRouteReconciler) verifyOrUpdateResource(ctx context.Context, route *gatewayv1.HTTPRoute, resourceID, hostname string, allResources []map[string]interface{}, domains []map[string]interface{}, log logr.Logger) error {
-	// Find the resource by ID in the pre-fetched list
-	var current map[string]interface{}
-	for _, res := range allResources {
-		if fmt.Sprintf("%v", res["resourceId"]) == resourceID {
-			current = res
-			break
-		}
-	}
-
-	if current == nil {
+// resources snapshot to avoid an extra API call.
+func (r *HTTPRouteReconciler) verifyOrUpdateResource(ctx context.Context, route *gatewayv1.HTTPRoute, resourceID, hostname string, resources pangolin.Resources, log logr.Logger) error {
+	current, found := resources.ByID(resourceID)
+	if !found {
 		// Resource disappeared — will be recreated on next reconciliation
 		log.Info("Resource no longer found during drift check", "resourceID", resourceID, "hostname", hostname)
 		r.Recorder.Eventf(route, corev1.EventTypeWarning, "DriftDetected", "Pangolin resource %s for hostname %s disappeared", resourceID, hostname)
@@ -242,13 +167,11 @@ func (r *HTTPRouteReconciler) verifyOrUpdateResource(ctx context.Context, route 
 
 	// Check headers drift
 	desiredHeaders := r.extractHeadersFromRoute(route, log)
-	currentHeadersRaw := current["headers"]
-	hasHeaderDrift := len(desiredHeaders) > 0 && currentHeadersRaw == nil
+	hasHeaderDrift := len(desiredHeaders) > 0 && !current.HasHeaders()
 
 	// Check SSO drift: annotation says disable but SSO is still enabled
 	disableSSO := route.Annotations["gateway.pangolin.net/disable-sso"] == "true"
-	currentSSO, _ := current["sso"].(bool)
-	hasSSODrift := disableSSO && currentSSO
+	hasSSODrift := disableSSO && current.SSOEnabled()
 
 	if !hasHeaderDrift && !hasSSODrift {
 		log.V(1).Info("No drift detected on resource config", "resourceID", resourceID, "hostname", hostname)

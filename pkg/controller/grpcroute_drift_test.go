@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/go-logr/logr"
 	"testing"
 	"time"
 
@@ -21,7 +22,18 @@ import (
 	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
-// --- verifyOrRecreateResource (GRPCRoute) ---
+// --- resource verification (GRPCRoute) ---
+
+// verifyGRPCResource runs the shared resource check for a GRPCRoute bound to
+// resourceID.
+func verifyGRPCResource(ctx context.Context, r *GRPCRouteReconciler, route *gatewayv1.GRPCRoute, resourceID string, log logr.Logger) error {
+	if route.Labels == nil {
+		route.Labels = map[string]string{}
+	}
+	route.Labels[ResourceIDLabel] = resourceID
+	_, _, err := ensureRouteResource(ctx, r.Client, r.PangolinClient, r.Recorder, route, r.routeResource(route, log), log)
+	return err
+}
 
 func TestGRPCRoute_VerifyOrRecreateResource_ResourceExists(t *testing.T) {
 	mockClient := new(internalMockPangolin)
@@ -46,14 +58,6 @@ func TestGRPCRoute_VerifyOrRecreateResource_ResourceExists(t *testing.T) {
 		},
 	}
 
-	gateway := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-gw",
-			Namespace: "default",
-			Labels:    map[string]string{SiteIDLabel: "123"},
-		},
-	}
-
 	// ListResources returns our resource
 	mockClient.On("ListResources", ctx).Return([]map[string]interface{}{
 		{
@@ -62,7 +66,7 @@ func TestGRPCRoute_VerifyOrRecreateResource_ResourceExists(t *testing.T) {
 		},
 	}, nil).Once()
 
-	err := r.verifyOrRecreateResource(ctx, route, gateway, "res-500", log)
+	err := verifyGRPCResource(ctx, r, route, "res-500", log)
 	assert.NoError(t, err)
 
 	// No events (resource exists with matching ID)
@@ -92,14 +96,6 @@ func TestGRPCRoute_VerifyOrRecreateResource_ResourceNotFound_Recreates(t *testin
 		},
 		Spec: gatewayv1.GRPCRouteSpec{
 			Hostnames: []gatewayv1.Hostname{"grpc.example.com"},
-		},
-	}
-
-	gateway := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-gw",
-			Namespace: "default",
-			Labels:    map[string]string{SiteIDLabel: "123"},
 		},
 	}
 
@@ -134,7 +130,7 @@ func TestGRPCRoute_VerifyOrRecreateResource_ResourceNotFound_Recreates(t *testin
 		"resourceId": "res-new-999",
 	}, nil).Once()
 
-	err := r.verifyOrRecreateResource(ctx, route, gateway, "res-old", log)
+	err := verifyGRPCResource(ctx, r, route, "res-old", log)
 	assert.NoError(t, err)
 
 	// DriftDetected event
@@ -184,17 +180,10 @@ func TestGRPCRoute_VerifyOrRecreateResource_ListResourcesError(t *testing.T) {
 		},
 	}
 
-	gateway := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-gw",
-			Namespace: "default",
-		},
-	}
-
 	// ListResources returns error
 	mockClient.On("ListResources", ctx).Return(nil, errors.New("api unavailable")).Once()
 
-	err := r.verifyOrRecreateResource(ctx, route, gateway, "res-500", log)
+	err := verifyGRPCResource(ctx, r, route, "res-500", log)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to list resources for verification")
 
@@ -225,13 +214,6 @@ func TestGRPCRoute_VerifyOrRecreateResource_NameDrift(t *testing.T) {
 		},
 	}
 
-	gateway := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-gw",
-			Namespace: "default",
-		},
-	}
-
 	// Resource found but name doesn't match expected "default-test-grpc"
 	mockClient.On("ListResources", ctx).Return([]map[string]interface{}{
 		{
@@ -240,7 +222,7 @@ func TestGRPCRoute_VerifyOrRecreateResource_NameDrift(t *testing.T) {
 		},
 	}, nil).Once()
 
-	err := r.verifyOrRecreateResource(ctx, route, gateway, "res-500", log)
+	err := verifyGRPCResource(ctx, r, route, "res-500", log)
 	assert.NoError(t, err) // name drift is informational only
 
 	// No DriftDetected event (name drift is logged but no event)
@@ -324,13 +306,6 @@ func TestGRPCRoute_VerifyOrRecreateResource_NumericID(t *testing.T) {
 		},
 	}
 
-	gateway := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test-gw",
-			Namespace: "default",
-		},
-	}
-
 	// Numeric resourceId (JSON float64) matching string "42"
 	mockClient.On("ListResources", ctx).Return([]map[string]interface{}{
 		{
@@ -339,7 +314,7 @@ func TestGRPCRoute_VerifyOrRecreateResource_NumericID(t *testing.T) {
 		},
 	}, nil).Once()
 
-	err := r.verifyOrRecreateResource(ctx, route, gateway, "42", log)
+	err := verifyGRPCResource(ctx, r, route, "42", log)
 	assert.NoError(t, err)
 
 	// No events or recreations
@@ -415,7 +390,7 @@ func TestReconcileTargets_NilPortBackendSkipped(t *testing.T) {
 
 	// reconcileTargets must not panic and must return an error because all
 	// backends were skipped and there are none left to process.
-	err := r.reconcileTargets(ctx, route, "res-nil-port", "12345", nil, ctrl.Log.WithName("test"))
+	err := r.reconcileTargets(ctx, route, "res-nil-port", "12345", ctrl.Log.WithName("test"))
 	assert.Error(t, err, "should error when all backends are skipped due to nil port")
 	assert.Contains(t, err.Error(), "no backend services found")
 
@@ -477,6 +452,8 @@ func TestReconcileGRPCRoute_ListDomainsFails(t *testing.T) {
 	req := reconcile.Request{NamespacedName: types.NamespacedName{Name: "grpc-no-domains", Namespace: "default"}}
 
 	// ListDomains fails
+	// No resource of this route's name exists yet, so one is created.
+	mockClient.On("ListResources", mock.Anything).Return([]map[string]interface{}{}, nil).Maybe()
 	mockClient.On("ListDomains", mock.Anything).Return(nil, errors.New("domains unavailable")).Once()
 
 	result, err := r.Reconcile(ctx, req)
@@ -672,10 +649,6 @@ func TestGRPCRoute_VerifyOrRecreateResource_AdoptionPath(t *testing.T) {
 		},
 	}
 
-	gateway := &gatewayv1.Gateway{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-gw", Namespace: "default"},
-	}
-
 	fakeK8s := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithObjects(route).
@@ -696,7 +669,7 @@ func TestGRPCRoute_VerifyOrRecreateResource_AdoptionPath(t *testing.T) {
 		{"resourceId": "res-adopted", "name": "default-test-grpc"},
 	}, nil).Once()
 
-	err := r.verifyOrRecreateResource(ctx, route, gateway, "res-old", log)
+	err := verifyGRPCResource(ctx, r, route, "res-old", log)
 	assert.NoError(t, err)
 
 	// Route label must be updated to adopted ID

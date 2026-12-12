@@ -38,7 +38,8 @@ pkg/
 └── testutil/
     ├── envtest.go                      # Envtest base suite
     ├── fixtures.go                     # Test data builders
-    └── mock_pangolin.go                # Mock Pangolin client
+    ├── fake_pangolin.go                # In-memory Pangolin (preferred)
+    └── mock_pangolin.go                # testify mock of the Pangolin client
 ```
 
 ### Test Types
@@ -55,6 +56,55 @@ pkg/
 - Mocked Pangolin API
 - Moderate execution time (5-10s per suite)
 - Example: `pkg/controller/gateway_controller_test.go`
+
+#### 3. State-Based Tests (in-memory Pangolin)
+- Run `Reconcile` against `testutil.FakePangolin` and a fake cluster
+- Assert on the state Pangolin and the cluster end up in, not on which calls were made
+- Fast execution (<1s), no envtest binaries needed
+- Examples: `pkg/controller/route_lifecycle_test.go`, `gateway_site_test.go`, `target_set_test.go`
+
+**Prefer this style for new controller tests.** It keeps working when the
+reconcilers are restructured, and it can express things the mock cannot:
+two routes sharing a hostname, a resource deleted behind the controller's back,
+idempotency across repeated reconciles.
+
+```go
+func TestTCPRouteLifecycle_ResourceDeletedInPangolinIsRecreated(t *testing.T) {
+    w := newRouteWorld(t,                       // fake cluster + FakePangolin
+        gatewayWith("gw", lifecycleClass, "42"),
+        service("db", "10.0.0.5", 5432),
+        tcpRoute("pg", "db", parent("gw")),
+    )
+    _, err := w.tcp.Reconcile(w.ctx, request("pg"))
+    require.NoError(t, err)
+
+    first, _ := w.resourceNamed("tcp-default-pg")
+    require.NoError(t, w.fp.DeleteResource(w.ctx, first.ID))   // drift
+
+    _, err = w.tcp.Reconcile(w.ctx, request("pg"))
+    require.NoError(t, err)
+
+    second, ok := w.resourceNamed("tcp-default-pg")           // assert on state
+    require.True(t, ok)
+    assert.NotEqual(t, first.ID, second.ID)
+}
+```
+
+`FakePangolin` implements the whole client interface in memory:
+
+| Need | Use |
+|---|---|
+| Pre-existing Pangolin state | `SeedResource`, `SeedTarget`, `SeedDomains` |
+| Inspect what Pangolin holds | `Resources()`, `Targets(resourceID)`, `HasResource(id)`, `ListSites` |
+| Simulate an API failure | `FailOn("DeleteTarget", err)`; clear with `FailOn("DeleteTarget", nil)` |
+| Check a call did (not) happen | `Calls("CreateResource")` |
+
+Values it returns have been through a JSON round trip, so numbers are `float64`
+exactly as from the real client. Like the real API, `CreateSite` returns no
+credentials and deleting a resource deletes its targets.
+
+The testify mock (`MockPangolinClient`) remains for the existing envtest suites
+and for tests that need to script an exact call sequence.
 
 ## Envtest Setup
 

@@ -44,17 +44,11 @@ func (s *HTTPRouteControllerTestSuite) TestHandleDelete_PartialTargetDeletionFai
 	s.mockPangolin.On("ListTargetsRaw", testutil.MockAnything, "res-partial").Return([]map[string]interface{}{
 		{
 			"targetId": float64(1),
-			"labels": map[string]interface{}{
-				"gateway.pangolin.net/httproute-name":      "delete-partial",
-				"gateway.pangolin.net/httproute-namespace": s.testNamespace,
-			},
+			"path":     "/",
 		},
 		{
 			"targetId": float64(2),
-			"labels": map[string]interface{}{
-				"gateway.pangolin.net/httproute-name":      "delete-partial",
-				"gateway.pangolin.net/httproute-namespace": s.testNamespace,
-			},
+			"path":     "/",
 		},
 	}, nil).Once()
 
@@ -136,10 +130,7 @@ func (s *HTTPRouteControllerTestSuite) TestHandleDelete_AllTargetsFail() {
 	s.mockPangolin.On("ListTargetsRaw", testutil.MockAnything, "res-all-fail").Return([]map[string]interface{}{
 		{
 			"targetId": float64(10),
-			"labels": map[string]interface{}{
-				"gateway.pangolin.net/httproute-name":      "delete-all-fail",
-				"gateway.pangolin.net/httproute-namespace": s.testNamespace,
-			},
+			"path":     "/",
 		},
 	}, nil).Once()
 
@@ -292,10 +283,11 @@ func (s *HTTPRouteControllerTestSuite) TestHandleDelete_ListTargetsRawFailsConti
 	}, "finalizer must be removed even when ListTargetsRaw fails")
 }
 
-// TestHandleDelete_LegacyTargetNoLabels verifies that targets without ownership
-// labels (created before label tracking was introduced) are deleted for safety
-// when the owning HTTPRoute is being deleted.
-func (s *HTTPRouteControllerTestSuite) TestHandleDelete_LegacyTargetNoLabels() {
+// TestHandleDelete_PathlessTargetPreserved verifies that a target with no path
+// is left alone when an HTTPRoute is deleted. The controller always creates
+// targets with a path, so a path-less target was put there by someone else and
+// is not this route's to delete; the resource it lives on is kept too.
+func (s *HTTPRouteControllerTestSuite) TestHandleDelete_PathlessTargetPreserved() {
 	gateway := testutil.NewTestGateway("gw-legacy", s.testNamespace)
 	gateway.Labels = map[string]string{controller.SiteIDLabel: testutil.TestSiteID}
 	err := s.Client().Create(s.Context(), gateway)
@@ -313,16 +305,9 @@ func (s *HTTPRouteControllerTestSuite) TestHandleDelete_LegacyTargetNoLabels() {
 		{"name": "legacy.example.com", "resourceId": "res-legacy"},
 	}, nil).Once()
 
-	// Legacy target — has no ownership labels
 	s.mockPangolin.On("ListTargetsRaw", testutil.MockAnything, "res-legacy").Return([]map[string]interface{}{
-		{
-			"targetId": float64(99),
-			// No "labels" key — this is a legacy target
-		},
+		{"targetId": float64(99)}, // no "path"
 	}, nil).Once()
-	s.mockPangolin.On("DeleteTarget", testutil.MockAnything, "99").Return(nil).Once()
-	// All targets removed → delete the resource too
-	s.mockPangolin.On("DeleteResource", testutil.MockAnything, "res-legacy").Return(nil).Once()
 
 	req := reconcile.Request{NamespacedName: types.NamespacedName{
 		Name: "delete-legacy", Namespace: s.testNamespace,
@@ -331,16 +316,20 @@ func (s *HTTPRouteControllerTestSuite) TestHandleDelete_LegacyTargetNoLabels() {
 	s.Require().NoError(err)
 	s.Require().Zero(result.RequeueAfter)
 
+	s.mockPangolin.AssertNotCalled(s.T(), "DeleteTarget")
+	s.mockPangolin.AssertNotCalled(s.T(), "DeleteResource")
+
 	s.Eventually(func() bool {
 		fresh := &gatewayv1.HTTPRoute{}
 		return s.Client().Get(s.Context(),
 			types.NamespacedName{Name: "delete-legacy", Namespace: s.testNamespace},
 			fresh) != nil
-	}, "finalizer must be removed after legacy target deletion")
+	}, "finalizer must be removed when the route owns no targets")
 }
 
 // TestHandleDelete_TargetFromOtherRouteSkipped verifies that targets owned by a
-// different HTTPRoute are preserved during deletion. Only this route's targets
+// different HTTPRoute (on a path this route has no rule for) are preserved
+// during deletion. Only this route's targets
 // should be deleted; shared resources must remain active for the other route.
 func (s *HTTPRouteControllerTestSuite) TestHandleDelete_TargetFromOtherRouteSkipped() {
 	gateway := testutil.NewTestGateway("gw-other", s.testNamespace)
@@ -364,17 +353,11 @@ func (s *HTTPRouteControllerTestSuite) TestHandleDelete_TargetFromOtherRouteSkip
 	s.mockPangolin.On("ListTargetsRaw", testutil.MockAnything, "res-shared").Return([]map[string]interface{}{
 		{
 			"targetId": float64(10),
-			"labels": map[string]interface{}{
-				"gateway.pangolin.net/httproute-name":      "delete-shared-res",
-				"gateway.pangolin.net/httproute-namespace": s.testNamespace,
-			},
+			"path":     "/",
 		},
 		{
 			"targetId": float64(20),
-			"labels": map[string]interface{}{
-				"gateway.pangolin.net/httproute-name":      "other-route", // different route!
-				"gateway.pangolin.net/httproute-namespace": s.testNamespace,
-			},
+			"path":     "/other", // a path this route has no rule for
 		},
 	}, nil).Once()
 
@@ -426,10 +409,7 @@ func (s *HTTPRouteControllerTestSuite) TestHandleDelete_DeleteResourceFailsQueue
 	s.mockPangolin.On("ListTargetsRaw", testutil.MockAnything, "res-del-fail").Return([]map[string]interface{}{
 		{
 			"targetId": float64(5),
-			"labels": map[string]interface{}{
-				"gateway.pangolin.net/httproute-name":      "delete-res-fail",
-				"gateway.pangolin.net/httproute-namespace": s.testNamespace,
-			},
+			"path":     "/",
 		},
 	}, nil).Once()
 	s.mockPangolin.On("DeleteTarget", testutil.MockAnything, "5").Return(nil).Once()

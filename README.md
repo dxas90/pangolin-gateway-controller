@@ -9,7 +9,7 @@ This controller implements the Kubernetes [Gateway API](https://gateway-api.sigs
 ### Features
 
 - ✅ Full Kubernetes Gateway API v1.4.1 support
-- ✅ HTTPRoute and GRPCRoute resources (v1)
+- ✅ HTTPRoute, GRPCRoute and TCPRoute resources
 - ✅ Automatic Pangolin site and resource management
 - ✅ Dynamic routing rule configuration with drift detection
 - ✅ Backend service discovery via ClusterIP
@@ -17,6 +17,7 @@ This controller implements the Kubernetes [Gateway API](https://gateway-api.sigs
 - ✅ Path-based routing (exact, prefix, regex)
 - ✅ Weighted traffic splitting (priority-based)
 - ✅ Resource idempotency (prevents duplicate creation)
+- ✅ HTTPRoutes can share a hostname; each manages and cleans up only its own paths
 - ✅ Configuration drift detection and auto-correction
 - ✅ Automatic WireGuard VPN deployment (newt)
 - ✅ Leader election for high availability
@@ -24,7 +25,7 @@ This controller implements the Kubernetes [Gateway API](https://gateway-api.sigs
 
 ## Architecture
 
-The controller implements a **5-tier reconciliation model** that bridges Kubernetes Gateway API resources with Pangolin's access management platform:
+The controller bridges Kubernetes Gateway API resources with Pangolin's access management platform:
 
 ```text
 Kubernetes Resources          Pangolin Resources
@@ -37,6 +38,7 @@ Gateway            ──────►   Newt Site (VPN)
 
 HTTPRoute          ──────►   Resource + Targets (with routing rules)
 GRPCRoute          ──────►   Resource + Targets (TCP/UDP)
+TCPRoute           ──────►   Resource + Targets (TCP, proxyPort from the Gateway listener)
 ```
 
 ### Key Components
@@ -45,7 +47,12 @@ GRPCRoute          ──────►   Resource + Targets (TCP/UDP)
 2. **Newt Reconciler** (`gateway-newt`) - Deploys WireGuard VPN pods, establishes secure tunnels
 3. **HTTPRoute Reconciler** - Manages HTTP resources with path-based routing and priority
 4. **GRPCRoute Reconciler** - Handles TCP/UDP services
-5. **Pangolin Client** - Integration API wrapper with idempotency and drift detection
+5. **TCPRoute Reconciler** - Exposes raw TCP services on a Gateway's TCP listener
+6. **Pangolin Client** - Integration API wrapper with idempotency and drift detection
+
+The three route reconcilers share one route lifecycle and one target sync; see
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the module map and
+[GLOSSARY.md](GLOSSARY.md) for the vocabulary.
 
 ### Components
 

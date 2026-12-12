@@ -560,23 +560,6 @@ func TestDisableSSO_SendsCorrectPayload(t *testing.T) {
 // SetResourceRoles — sends correct payload
 // ---------------------------------------------------------------------------
 
-func TestSetResourceRoles_SendsRoleIDs(t *testing.T) {
-	var body map[string]interface{}
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewDecoder(r.Body).Decode(&body)
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("{}"))
-	}))
-	defer srv.Close()
-
-	c := newTestClient(srv)
-	err := c.SetResourceRoles(context.Background(), "res-1", []string{"role-a", "role-b"})
-	require.NoError(t, err)
-	ids, ok := body["roleIds"].([]interface{})
-	require.True(t, ok)
-	assert.Len(t, ids, 2)
-}
-
 // ---------------------------------------------------------------------------
 // GetServerVersion — response body path
 // ---------------------------------------------------------------------------

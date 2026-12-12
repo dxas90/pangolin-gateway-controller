@@ -104,17 +104,6 @@ type HealthCheck struct {
 	Timeout  int    `json:"timeout,omitempty"`
 }
 
-// Target represents a routing target
-type Target struct {
-	ID         string            `json:"id,omitempty"`
-	ResourceID string            `json:"resourceId"`
-	Hostname   string            `json:"hostname"`
-	Port       int               `json:"port"`
-	Protocol   string            `json:"protocol"`
-	Path       string            `json:"path,omitempty"`
-	Labels     map[string]string `json:"labels,omitempty"`
-}
-
 // Rule represents a routing rule
 type Rule struct {
 	ID         string            `json:"id,omitempty"`
@@ -269,96 +258,9 @@ func (c *Client) UpdateResource(ctx context.Context, resourceID string, data map
 	return err
 }
 
-// CreateTarget creates a new routing target
-func (c *Client) CreateTarget(ctx context.Context, resourceID string, target *Target) (*Target, error) {
-	path := fmt.Sprintf("/public-resource/%s/target", resourceID)
-	respBody, err := c.doRequest(ctx, http.MethodPut, path, target)
-	if err != nil {
-		return nil, err
-	}
-
-	// API returns {"data": {...}}
-	var response struct {
-		Data Target `json:"data"`
-	}
-	if err := json.Unmarshal(respBody, &response); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-
-	return &response.Data, nil
-}
-
-// ListTargets lists all targets for a resource
-func (c *Client) ListTargets(ctx context.Context, resourceID string) ([]Target, error) {
-	path := fmt.Sprintf("/public-resource/%s/targets", resourceID)
-	respBody, err := c.doRequest(ctx, http.MethodGet, path, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	// API returns {"data": {"targets": [...]}}
-	var response struct {
-		Data struct {
-			Targets []Target `json:"targets"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(respBody, &response); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-
-	return response.Data.Targets, nil
-}
-
 // DeleteTarget deletes a target
 func (c *Client) DeleteTarget(ctx context.Context, targetID string) error {
 	path := fmt.Sprintf("/target/%s", targetID)
-	_, err := c.doRequest(ctx, http.MethodDelete, path, nil)
-	return err
-}
-
-// CreateRule creates a new routing rule
-func (c *Client) CreateRule(ctx context.Context, resourceID string, rule *Rule) (*Rule, error) {
-	path := fmt.Sprintf("/public-resource/%s/rule", resourceID)
-	respBody, err := c.doRequest(ctx, http.MethodPut, path, rule)
-	if err != nil {
-		return nil, err
-	}
-
-	// API returns {"data": {...}}
-	var response struct {
-		Data Rule `json:"data"`
-	}
-	if err := json.Unmarshal(respBody, &response); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-
-	return &response.Data, nil
-}
-
-// ListRules lists all rules for a resource
-func (c *Client) ListRules(ctx context.Context, resourceID string) ([]Rule, error) {
-	path := fmt.Sprintf("/public-resource/%s/rules", resourceID)
-	respBody, err := c.doRequest(ctx, http.MethodGet, path, nil)
-	if err != nil {
-		return nil, err
-	}
-
-	// API returns {"data": {"rules": [...]}}
-	var response struct {
-		Data struct {
-			Rules []Rule `json:"rules"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(respBody, &response); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-
-	return response.Data.Rules, nil
-}
-
-// DeleteRule deletes a routing rule
-func (c *Client) DeleteRule(ctx context.Context, resourceID, ruleID string) error {
-	path := fmt.Sprintf("/public-resource/%s/rule/%s", resourceID, ruleID)
 	_, err := c.doRequest(ctx, http.MethodDelete, path, nil)
 	return err
 }
@@ -527,17 +429,6 @@ func (c *Client) CreateTargetRaw(ctx context.Context, resourceID string, targetD
 	}
 
 	return response.Data, nil
-}
-
-// SetResourceRoles sets the allowed roles for a resource
-// Endpoint: POST /public-resource/{resourceId}/roles
-func (c *Client) SetResourceRoles(ctx context.Context, resourceID string, roleIDs []string) error {
-	path := fmt.Sprintf("/public-resource/%s/roles", resourceID)
-	payload := map[string]interface{}{
-		"roleIds": roleIDs,
-	}
-	_, err := c.doRequest(ctx, http.MethodPost, path, payload)
-	return err
 }
 
 // DisableSSO disables SSO for a resource

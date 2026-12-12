@@ -49,6 +49,10 @@ go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
 setup-envtest use 1.28.x!
 ```
 
+New controller tests should run `Reconcile` against the in-memory
+`testutil.FakePangolin` and assert on the state Pangolin ends up holding (see
+`route_lifecycle_test.go`, `gateway_site_test.go`, `target_set_test.go`).
+
 **See `TESTING.md` for comprehensive testing guide.**
 
 ### Docker & Deployment
@@ -68,12 +72,14 @@ make deploy-examples
 
 ## Architecture
 
-### 5-Tier Reconciliation Model
+### Reconcilers
+
+Domain terms used below (site, resource, target, target set, binding) are
+defined in `GLOSSARY.md`.
 
 1. **Gateway Reconciler** (`pkg/controller/gateway_controller.go`)
    - Controller name: `gateway-site` (unique identifier)
    - Creates Pangolin newt-type Site named `pgc-{gateway-name}`
-   - Uses `PickSiteDefaults()` API to get subnet, exit node, and credentials
    - Stores site ID in Gateway label: `gateway.pangolin.net/site-id`
    - Creates Secret with newt credentials for VPN authentication
    - Finalizer ensures site deletion when Gateway is deleted
@@ -85,47 +91,83 @@ make deploy-examples
    - Creates Deployment + ClusterIP Service for WireGuard (ports 51820, 51821 UDP)
    - Newt endpoint auto-derived: `api.example.com` → `pangolin.example.com`
 
-3. **HTTPRoute Reconciler** (`pkg/controller/httproute_controller.go`)
+3. **HTTPRoute Reconciler** (`pkg/controller/httproute_*.go`)
    - One Pangolin resource per unique hostname (shared across HTTPRoutes)
    - Resources named by full hostname (e.g., "test.dev0ps.me")
    - Path-based target ownership: Each HTTPRoute manages only its rule paths
-   - Creates targets pointing to Service ClusterIP addresses
    - SSO configuration via annotation: `gateway.pangolin.net/disable-sso=true`
 
-4. **GRPCRoute Reconciler** (`pkg/controller/grpcroute_controller.go`)
-   - Handles TCP/UDP services
+4. **GRPCRoute Reconciler** (`pkg/controller/grpcroute_*.go`)
+   - Handles TCP/UDP services; one resource per route, named `{namespace}-{name}`
    - Protocol specified via annotation: `gateway.pangolin.net/protocol` (tcp/udp)
    - Creates Pangolin resources with `mode: tcp` or `mode: udp` (canonical field since 1.19.x)
 
-5. **Pangolin Client** (`pkg/pangolin/client.go`)
+5. **TCPRoute Reconciler** (`pkg/controller/tcproute_controller.go`)
+   - One resource per route, named `tcp-{namespace}-{name}`, `mode: tcp`
+   - `proxyPort` comes from the parent Gateway's TCP listener
+   - Programs the first parent of ours; further parents get `MultipleParentsNotSupported`
+   - Reports `ResolvedRefs`; checks ReferenceGrant for cross-namespace Services
+
+6. **Pangolin Client** (`pkg/pangolin/client.go`)
    - REST API wrapper for Pangolin Integration API
    - Bearer token authentication
    - All responses wrapped in `{"data": {...}}` structure
+
+### Shared Modules
+
+The route reconcilers are thin: each one says what Pangolin state its route kind
+wants. What they have in common lives in these modules, and that is where
+changes to shared behaviour belong.
+
+- **Route lifecycle** (`pkg/controller/route_lifecycle.go`): `runRoute` is the
+  `Reconcile` body of all three route kinds (fetch, finalizer, outcome metrics,
+  release on delete). Also parent resolution (`resolveRouteParent`, including the
+  GatewayClass filter), per-parent status (`writeParentStatus`,
+  `pruneParentStatuses`) and the one-resource-per-route binding used by GRPCRoute
+  and TCPRoute (`ensureRouteResource`, `releaseRouteResource`).
+- **Target set** (`pkg/controller/target_set.go`): `syncTargets` makes a
+  resource's targets match what a route wants, and `releaseTargets` removes them
+  on delete. It owns target matching, drift replacement, orphan cleanup and the
+  ownership rule. No reconciler calls `CreateTargetRaw`/`DeleteTarget` directly.
+- **Backend resolution** (`pkg/controller/backend.go`): backendRef → Service →
+  ClusterIP, for all route kinds.
+- **Gateway site binding** (`pkg/controller/gateway_site.go`): the names derived
+  from a Gateway, the site-ID label, the newt credentials Secret keys, site
+  invalidation and the newt restart.
+- **Pangolin seam** (`pkg/pangolin/resources.go`, `sites.go`): typed lookups and
+  the idempotency rules (`FetchResources`, `CreateOrAdoptResource`,
+  `DeleteResourceIfExists`, `EnsureSite`, `FindSite`, `DeleteSiteIfExists`,
+  `IsSiteGone`). Reconcilers use these instead of parsing raw response maps.
 
 ### Key Design Patterns
 
 #### Resource Idempotency
 
-- Always check for existing resources by name before creating
-- Pattern: `findExistingResourceBySubdomain()` searches via `ListResources()`
-- Prevents duplicate creation and 409 conflicts
+- Always look for an existing resource by name before creating
+- `pangolin.FetchResources()` returns a snapshot with `ByName()` / `ByID()`
+- `pangolin.CreateOrAdoptResource()` adopts the existing resource on a 409
+- GRPCRoute/TCPRoute go through `ensureRouteResource()`, which also adopts by
+  name when the resource-ID label was lost and recreates when the resource was
+  deleted in Pangolin
 
-#### Path-Based Target Ownership
+#### Target Ownership
 
-- Multiple HTTPRoutes can share the same Pangolin resource (same hostname)
-- Each HTTPRoute manages only targets matching its rule paths
-- Prevents deletion loops when routes share resources
+- A GRPCRoute or TCPRoute owns every target on its resource (`ownsWholeResource()`)
+- HTTPRoutes sharing a hostname share its resource; each owns only the targets
+  on its own rule paths (`ownsPaths(...)`)
+- The same rule is used on reconcile and on delete
+- Pangolin targets carry no labels: ownership cannot be stored on the target
 
 #### Credential Preservation (CRITICAL)
 
+`CreateSite()` does NOT return credentials; they come from `PickSiteDefaults()`
+and cannot be read back later. `pangolin.EnsureSite()` owns this:
+
 ```go
-// CreateSite() does NOT return credentials - must preserve from PickSiteDefaults
-defaults, _ := client.PickSiteDefaults(ctx)
-site := &Site{NewtID: defaults.NewtID, Secret: defaults.NewtSecret}
-createdSite, _ := client.CreateSite(ctx, site)
-// CRITICAL: Preserve credentials from original defaults
-createdSite.NewtID = site.NewtID
-createdSite.Secret = site.Secret
+site, created, err := pangolin.EnsureSite(ctx, client, siteName)
+// created == true:  site.NewtID / site.Secret are set — write the Secret
+// created == false: the site already existed — its credentials are in the
+//                   Secret already; do NOT overwrite it
 ```
 
 #### Controller Name Uniqueness
@@ -271,15 +313,17 @@ curl -H "Authorization: Bearer $PANGOLIN_API_KEY" \
 
 ## Common Pitfalls
 
-1. **Missing GatewayClass filter**: Always check `gateway.Spec.GatewayClassName == r.ControllerClass`
-2. **Credential loss**: CreateSite doesn't return credentials - preserve from PickSiteDefaults
+1. **Missing GatewayClass filter**: Gateway/Newt reconcilers check `gateway.Spec.GatewayClassName == r.ControllerClass`; route reconcilers get it from `resolveRouteParent()` — don't fetch parent Gateways by hand
+2. **Credential loss**: CreateSite doesn't return credentials - use `pangolin.EnsureSite()` and only write the Secret when it reports `created`
 3. **Wrong endpoint for newt**: Newt connects to `pangolin.example.com`, not `api.example.com/v1`
 4. **Finalizer deadlock**: Remove finalizer AFTER cleaning up Pangolin resources
 5. **Service ClusterIP**: Use ClusterIP addresses in targets, not DNS names
 6. **RBAC permissions**: Requires Secrets, Deployments, Services - not just Gateway API resources
 7. **Controller name conflicts**: Use unique names via `.Named()` when multiple controllers watch same resource
-8. **Shared resource deletion**: Only delete targets matching current HTTPRoute's paths
+8. **Shared resource deletion**: Only delete targets matching current HTTPRoute's paths — go through `syncTargets`/`releaseTargets`, never delete targets directly
 9. **Invalid hostnames**: Filter hostnames that don't match Pangolin domains
+10. **Status for foreign parents**: Never write route status for a Gateway of another class
+11. **Numeric IDs**: IDs arrive as JSON `float64`; `fmt.Sprintf("%v")` renders large ones as `1e+06`. Use the typed `pangolin` functions
 
 ## Debugging
 
@@ -336,9 +380,12 @@ kubectl set env deployment/pangolin-gateway-controller LOG_LEVEL=debug -n pangol
 ├── cmd/controller/          # Main entry point
 ├── pkg/
 │   ├── config/             # Configuration loading and validation
-│   ├── controller/         # Reconcilers (gateway, newt, httproute, grpcroute)
+│   ├── controller/         # Reconcilers (gateway, newt, httproute, grpcroute, tcproute)
+│   │                       #   + shared modules: route_lifecycle, target_set,
+│   │                       #     backend, gateway_site
 │   ├── metrics/            # Prometheus metrics definitions
-│   └── pangolin/           # Pangolin API client
+│   ├── pangolin/           # Pangolin API client, typed resource/site functions
+│   └── testutil/           # envtest suite, fixtures, in-memory FakePangolin, mock
 ├── config/                 # Kubernetes manifests (RBAC, deployment)
 ├── examples/               # Example Gateway/HTTPRoute resources
 ├── k8s/
@@ -349,6 +396,7 @@ kubectl set env deployment/pangolin-gateway-controller LOG_LEVEL=debug -n pangol
 
 ## Additional Documentation
 
+- **GLOSSARY.md** - Domain vocabulary (site, resource, target set, bindings)
 - **IMPROVEMENTS.md** - Detailed roadmap of implemented and pending improvements
 - **RUNBOOK.md** - Operational procedures for finalizers, troubleshooting, and emergencies
 - **OPERATOR-PATTERNS.md** - Production operator patterns implementation status

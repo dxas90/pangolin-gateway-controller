@@ -48,11 +48,9 @@ func (s *NewtControllerTestSuite) SetupTest() {
 		Client:          s.Client(),
 		Log:             ctrl.Log.WithName("test").WithName("Newt"),
 		Scheme:          s.Client().Scheme(),
-		PangolinClient:  s.mockPangolin,
 		ControllerClass: testutil.TestGatewayClass,
 		NewtImage:       controller.NewtImage,
 		NewtEndpoint:    "https://pangolin.example.com",
-		PangolinBaseURL: "https://api.example.com/v1",
 		Config:          cfg,
 		Recorder:        record.NewFakeRecorder(100),
 	}
