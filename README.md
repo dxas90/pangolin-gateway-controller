@@ -224,6 +224,7 @@ Pangolin-specific annotations control resource behaviour:
 
 | Annotation | Resource | Values | Default | Description |
 | --- | --- | --- | --- | --- |
+| `gateway.pangolin.net/programmed` | HTTPRoute | JSON | set by the controller | Hostnames and paths the controller programmed for this route. Managed by the controller; do not edit |
 | `gateway.pangolin.net/disable-sso` | HTTPRoute | `"true"` / `"false"` | `"false"` (SSO enabled) | Disable Pangolin SSO for this route |
 | `gateway.pangolin.net/protocol` | GRPCRoute | `"tcp"` / `"udp"` | `"tcp"` | Layer-4 protocol for the Pangolin resource |
 

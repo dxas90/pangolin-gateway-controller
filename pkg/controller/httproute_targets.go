@@ -54,24 +54,23 @@ func httpTargetPriority(ruleIdx, backendIdx int, weight *int32) int {
 	return min(max(priority, minTargetPriority), maxTargetPriority)
 }
 
-// httpRouteOwnership is the set of targets an HTTPRoute owns on a shared
-// (per-hostname) Pangolin resource: those on the route's rule paths.
+// httpRouteOwnership is the set of targets an HTTPRoute's current spec owns on
+// a shared (per-hostname) Pangolin resource: those on the route's rule paths.
+// Reconcile and delete widen it with the paths the route programmed earlier
+// (see ownedPaths).
 func httpRouteOwnership(route *gatewayv1.HTTPRoute) targetOwnership {
-	paths := make([]string, 0, len(route.Spec.Rules))
-	for _, rule := range route.Spec.Rules {
-		p, _ := httpRulePath(rule)
-		paths = append(paths, p)
-	}
-	return ownsPaths(paths...)
+	return ownsPaths(httpRulePaths(route)...)
 }
 
 // reconcileTargets creates or updates backend targets in Pangolin.
 // Each HTTPRoute backend becomes a target with routing properties (path,
-// match type, priority); the target set applies the difference.
-func (r *HTTPRouteReconciler) reconcileTargets(ctx context.Context, route *gatewayv1.HTTPRoute, resourceID, siteID string, log logr.Logger) error {
+// match type, priority); the target set applies the difference to the targets
+// the route owns. It returns how many owned, unwanted targets could not be
+// deleted.
+func (r *HTTPRouteReconciler) reconcileTargets(ctx context.Context, route *gatewayv1.HTTPRoute, resourceID, siteID string, owns targetOwnership, log logr.Logger) (undeleted int, err error) {
 	siteIDInt, err := strconv.Atoi(siteID)
 	if err != nil {
-		return fmt.Errorf("invalid site ID %s: %w", siteID, err)
+		return 0, fmt.Errorf("invalid site ID %s: %w", siteID, err)
 	}
 
 	var desired []desiredTarget
@@ -84,13 +83,13 @@ func (r *HTTPRouteReconciler) reconcileTargets(ctx context.Context, route *gatew
 
 		for backendIdx, backendRef := range rule.BackendRefs {
 			if err := ctx.Err(); err != nil {
-				return err
+				return 0, err
 			}
 
 			serviceName := string(backendRef.Name)
 			svc, err := requireBackendService(ctx, r.Client, route.Namespace, backendRef.BackendRef)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			clusterIP := svc.Spec.ClusterIP
 
@@ -119,13 +118,14 @@ func (r *HTTPRouteReconciler) reconcileTargets(ctx context.Context, route *gatew
 		}
 	}
 
-	result, err := syncTargets(ctx, r.PangolinClient, resourceID, siteIDInt, desired, httpRouteOwnership(route), log)
+	result, err := syncTargets(ctx, r.PangolinClient, resourceID, siteIDInt, desired, owns, log)
 	metrics.PangolinTargets.WithLabelValues("true").Set(float64(result.Remaining))
 	for _, t := range result.Created {
 		r.Recorder.Eventf(route, corev1.EventTypeNormal, "TargetCreated",
 			"Created target %s (backend %s:%d, path=%s)", t.ID, t.IP, t.Port, t.path())
 	}
 	// A target that could not be deleted is retried on the next reconcile; it
-	// must not stop the route's other targets from being served.
-	return err
+	// must not stop the route's other targets from being served. The count is
+	// reported so the route keeps remembering the paths it still has to clean.
+	return len(result.DeleteFailures), err
 }

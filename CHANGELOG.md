@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Resource IDs of 1,000,000 and above are no longer rendered in exponent form
 - A route listing the same backend endpoint twice creates one target, not two
 - HTTPRoute: target priority is kept inside the 1–1000 range Pangolin accepts. A route with ten or more rules, or a backend weight above 1000, was rejected by Pangolin and failed to reconcile
+- HTTPRoute: changing a rule path or removing a hostname no longer leaves the old target or resource behind in Pangolin. The route records what it programmed in the `gateway.pangolin.net/programmed` annotation and cleans up what its spec no longer lists, on reconcile and on delete
 - HTTPRoute: a backend with `weight: 0` gets no target (it was sent with priority 0 and rejected)
 
 ### Changed
